@@ -185,17 +185,22 @@
 </main>
 
 <footer class="page-foot">
-  <button type="button" class="link-btn" id="resetTokenBtn">API 토큰 재설정</button>
+  <button type="button" class="link-btn" id="resetTokenBtn">백엔드 연결 설정 (URL·토큰)</button>
 </footer>
 
-<!-- 최초 접속 시 토큰 입력 -->
+<!-- 최초 접속 시 백엔드 연결 설정 -->
 <div class="overlay" id="tokenOverlay" hidden>
   <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="tokenTitle">
-    <h2 id="tokenTitle">API 토큰 입력</h2>
+    <h2 id="tokenTitle">백엔드 연결 설정</h2>
     <p class="sheet-desc">
-      이 대시보드는 GAS API 토큰이 있어야 데이터를 조회할 수 있습니다.
-      토큰은 이 브라우저의 <code>localStorage</code>에만 저장되며 서버나 소스코드에 남지 않습니다.
+      이 대시보드는 본인의 GAS 웹앱 URL 과 API 토큰이 있어야 데이터를 조회할 수 있습니다.
+      두 값 모두 이 브라우저의 <code>localStorage</code>에만 저장되며 소스코드에는 남지 않습니다.
     </p>
+    <label class="field">
+      <span>GAS 웹앱 URL</span>
+      <input type="url" id="gasUrlInput" autocomplete="off" autocapitalize="off" spellcheck="false"
+             placeholder="https://script.google.com/macros/s/…/exec">
+    </label>
     <label class="field">
       <span>API 토큰</span>
       <input type="password" id="tokenInput" autocomplete="off" autocapitalize="off" spellcheck="false"
@@ -207,8 +212,10 @@
       <button type="button" class="btn btn-primary" id="tokenSaveBtn">저장하고 시작</button>
     </div>
     <p class="sheet-hint">
-      아직 토큰을 만든 적이 없다면 “최초 발급받기”를 누르세요. 이미 발급된 경우에는
+      URL은 Apps Script 편집기의 <b>배포 → 웹 앱</b>에서 나오는 <code>/exec</code> 주소 전체입니다.
+      아직 토큰을 만든 적이 없다면 URL을 넣고 “최초 발급받기”를 누르세요. 이미 발급된 경우에는
       <code>already_initialized</code> 가 반환되며, 기존 토큰을 그대로 입력해야 합니다.
+      토큰을 이미 저장해 두었다면 토큰칸은 비워 둬도 됩니다.
     </p>
   </div>
 </div>

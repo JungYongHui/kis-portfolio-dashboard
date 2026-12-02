@@ -10,11 +10,62 @@
   'use strict';
 
   var TOKEN_KEY = 'apiToken';
+  var URL_KEY = 'gasUrl';
+
+  /** 붙여넣기 흔적(앞뒤 공백·따옴표·꺾쇠)을 걷어낸다. */
+  function normalizeUrl(raw) {
+    var s = String(raw == null ? '' : raw).trim();
+    if (!s) return '';
+    return s.replace(/^[<"'\s]+|[>"'\s]+$/g, '');
+  }
+
+  function isValidUrl(raw) {
+    return /^https?:\/\/\S+$/i.test(normalizeUrl(raw));
+  }
+
+  /**
+   * 백엔드(GAS 웹앱) URL. localStorage 값이 우선이고, 없으면 config.js 의
+   * gasWebAppUrl 을 본다(공개 저장소에서는 비어 있다).
+   */
+  function getGasUrl() {
+    var stored = '';
+    try {
+      stored = normalizeUrl(global.localStorage.getItem(URL_KEY));
+    } catch (e) {
+      stored = '';
+    }
+    if (stored) return stored;
+    var cfg = global.DASHBOARD_CONFIG || {};
+    return normalizeUrl(cfg.gasWebAppUrl);
+  }
+
+  function setGasUrl(url) {
+    var value = normalizeUrl(url);
+    if (!value) return false;
+    try {
+      global.localStorage.setItem(URL_KEY, value);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function clearGasUrl() {
+    try {
+      global.localStorage.removeItem(URL_KEY);
+    } catch (e) {
+      /* no-op */
+    }
+  }
+
+  function hasGasUrl() {
+    return !!getGasUrl();
+  }
 
   function gasUrl() {
-    var cfg = global.DASHBOARD_CONFIG || {};
-    if (!cfg.gasWebAppUrl) throw new Error('config.js 의 gasWebAppUrl 이 비어 있습니다.');
-    return cfg.gasWebAppUrl;
+    var url = getGasUrl();
+    if (!url) throw ApiError('백엔드(웹앱) URL이 설정되지 않았습니다.', 'no_gas_url');
+    return url;
   }
 
   /** localStorage 는 사파리 프라이빗 모드 등에서 throw 할 수 있으므로 항상 감싼다. */
@@ -112,6 +163,12 @@
     apiGet: apiGet,
     apiPost: apiPost,
     bootstrapToken: bootstrapToken,
+    getGasUrl: getGasUrl,
+    setGasUrl: setGasUrl,
+    clearGasUrl: clearGasUrl,
+    hasGasUrl: hasGasUrl,
+    isValidUrl: isValidUrl,
+    hasConfig: function () { return hasGasUrl() && hasToken(); },
     getToken: getToken,
     setToken: setToken,
     clearToken: clearToken,

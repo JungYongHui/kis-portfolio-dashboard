@@ -143,14 +143,28 @@
     });
   }
 
-  /* ── 토큰 입력 ──────────────────────────────────── */
+  /* ── 백엔드 연결 설정 ───────────────────────────── */
 
-  function openTokenSheet(message) {
+  function setSheetError(message) {
     var err = $('tokenError');
     if (message) { err.hidden = false; err.textContent = message; }
     else { err.hidden = true; err.textContent = ''; }
+  }
+
+  /**
+   * 설정 시트를 연다. 저장된 URL 은 미리 채우고, 토큰은 보안상 항상 빈칸으로 둔다
+   * (이미 저장돼 있으면 비워 둬도 기존 값이 유지된다).
+   */
+  function openTokenSheet(message) {
+    var url = API.getGasUrl();
+    $('gasUrlInput').value = url;
+    $('tokenInput').value = '';
+    $('tokenInput').placeholder = API.hasToken()
+      ? '저장된 토큰 사용 중 (바꾸려면 입력)'
+      : '예: 550e8400-e29b-…';
+    setSheetError(message);
     $('tokenOverlay').hidden = false;
-    $('tokenInput').focus();
+    (url ? $('tokenInput') : $('gasUrlInput')).focus();
   }
 
   function closeTokenSheet() {
@@ -158,12 +172,35 @@
     $('tokenInput').value = '';
   }
 
+  /** 입력값에서 URL을 읽어 검증하고 저장한다. 실패하면 메시지를 보여주고 false. */
+  function saveGasUrlFromInput() {
+    var url = $('gasUrlInput').value.trim();
+    if (!url) { setSheetError('백엔드(웹앱) URL을 입력해주세요.'); $('gasUrlInput').focus(); return false; }
+    if (!API.isValidUrl(url)) {
+      setSheetError('URL 형식이 올바르지 않습니다. https://script.google.com/…/exec 전체 주소를 붙여넣어 주세요.');
+      $('gasUrlInput').focus();
+      return false;
+    }
+    if (!API.setGasUrl(url)) {
+      setSheetError('이 브라우저에서 localStorage 를 쓸 수 없습니다(프라이빗 모드?).');
+      return false;
+    }
+    return true;
+  }
+
   function wireTokenSheet() {
     $('tokenSaveBtn').addEventListener('click', function () {
-      var value = $('tokenInput').value.trim();
-      if (!value) { openTokenSheet('토큰을 입력해주세요.'); return; }
-      if (!API.setToken(value)) {
-        openTokenSheet('이 브라우저에서 localStorage 를 쓸 수 없습니다(프라이빗 모드?).');
+      if (!saveGasUrlFromInput()) return;
+
+      var token = $('tokenInput').value.trim();
+      if (token) {
+        if (!API.setToken(token)) {
+          setSheetError('이 브라우저에서 localStorage 를 쓸 수 없습니다(프라이빗 모드?).');
+          return;
+        }
+      } else if (!API.hasToken()) {
+        setSheetError('API 토큰을 입력해주세요. (아직 없다면 “최초 발급받기”)');
+        $('tokenInput').focus();
         return;
       }
       closeTokenSheet();
@@ -174,19 +211,26 @@
       if (e.key === 'Enter') $('tokenSaveBtn').click();
     });
 
+    $('gasUrlInput').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') $('tokenSaveBtn').click();
+    });
+
     $('bootstrapBtn').addEventListener('click', async function () {
+      // 발급은 URL 로 GAS 를 호출해야 하므로 URL을 먼저 검증·저장한다.
+      if (!saveGasUrlFromInput()) return;
+
       var btn = this;
       btn.disabled = true;
       try {
         var token = await API.bootstrapToken();
         $('tokenInput').value = token || '';
-        $('tokenError').hidden = true;
+        setSheetError('');
         toast('토큰이 발급됐습니다. 저장하고 시작을 누르세요.');
       } catch (e) {
-        openTokenSheet(
+        setSheetError(
           e.code === 'already_initialized'
             ? '이미 발급된 토큰이 있습니다. 기존 토큰을 입력해주세요.'
-            : '발급 실패: ' + e.message
+            : (e.code === 'no_gas_url' ? '백엔드(웹앱) URL을 먼저 입력해주세요.' : '발급 실패: ' + e.message)
         );
       } finally {
         btn.disabled = false;
@@ -195,7 +239,7 @@
 
     $('resetTokenBtn').addEventListener('click', function () {
       API.clearToken();
-      openTokenSheet('새 토큰을 입력해주세요.');
+      openTokenSheet('새 토큰을 입력해주세요. URL도 바꾸려면 함께 수정하세요.');
     });
   }
 
@@ -815,7 +859,14 @@
 
   async function load() {
     if (state.loading) return;
-    if (!API.hasToken()) { openTokenSheet(); return; }
+    if (!API.hasConfig()) {
+      openTokenSheet(
+        API.hasToken()
+          ? '백엔드(웹앱) URL을 입력해주세요. 저장된 토큰은 그대로 쓰입니다.'
+          : ''
+      );
+      return;
+    }
 
     state.loading = true;
     $('reloadBtn').disabled = true;
@@ -847,6 +898,11 @@
         API.clearToken();
         setStatus('');
         openTokenSheet('토큰이 유효하지 않습니다. 다시 입력해주세요.');
+        return;
+      }
+      if (e.code === 'no_gas_url') {
+        setStatus('');
+        openTokenSheet('백엔드(웹앱) URL을 입력해주세요.');
         return;
       }
       setStatus('불러오기 실패: ' + e.message, true);
@@ -885,6 +941,6 @@
   $('reloadBtn').addEventListener('click', load);
   setView('holdings');
 
-  if (API.hasToken()) load();
+  if (API.hasConfig()) load();
   else openTokenSheet();
 })();
