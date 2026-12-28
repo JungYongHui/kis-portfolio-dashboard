@@ -1,76 +1,85 @@
 /**
- * 리밸런싱 실주문 뷰.
+ * 리밸런싱 주문 뷰 (v6 계약 — docs/api-contract.md "리밸런싱 v6").
  *
- * ── 안전 설계 (trading-safety-review 스킬 / docs/api-contract.md "실주문 안전장치") ──
+ * ── 안전 설계 ──
+ *  1. 흐름: `rebalancePlan`(읽기 전용, planId 발급) → 체크/수량 줄이기 → 커스텀 확인 모달 → `executeOrders`.
+ *     `API.apiPost('executeOrders', …)` 호출은 이 파일의 `executeConfirmed()` **단 하나**이고,
+ *     그 함수는 `#orderConfirmBtn` click 핸들러에서만 불린다. `global.OrdersView` 로 공개하지 않는다.
+ *  2. `pendingApproval` 토큰: `openConfirm()` 만 채우고 `executeConfirmed()` 가 즉시 소비한다(더블탭 방지).
+ *     승인 토큰에는 **모달에 표시한 바로 그 요청 바디**(planId + items)가 들어 있고, 전송은 그 바디 그대로다.
+ *  3. 네이티브 confirm()/alert() 금지 — 커스텀 모달만.
+ *  4. planId 는 1회용·유효시간(expiresAt) 있음. 만료 시각이 지나거나 곧 지나면 실행 버튼을 막고
+ *     재조회를 요구한다. 실행을 **시도한 뒤에는**(성공·실패 무관) planId 가 소진되므로 계획을 다시 받는다.
+ *     (이전 Phase 5 의 "실행 직전 계획 재조회·대조"는 서버가 실행 시점에 계획을 새로 계산했기 때문에 필요했다.
+ *      v6 는 서버가 planId 로 사용자가 본 계획에 묶고 수량은 줄이기만 허용하므로, 재확인은
+ *      "만료 재검사 + 모달에 전송 바디 그대로 표시"로 바뀌었다.)
+ *  5. 전송 실패: 서버가 JSON 으로 거부했으면 "전송 안 됨", 네트워크 오류·비JSON 응답이면
+ *     "주문이 나갔을 수 있음" 경고 + 감사로그 자동 재조회. 실패 후 확인 버튼은 숨긴다.
+ *  6. dryRun 이면 화면 상단·확인 모달에 "모의 모드 — 실제 주문 안 나감"을 분명히 표시한다.
  *
- *  1. 흐름은 항상 `rebalancePlan`(읽기전용 dry-run) → 체크박스 선택 → **계획 재조회·대조** →
- *     커스텀 확인 모달 → `executeOrders` 순서다. 이 순서를 건너뛰는 코드 경로는 존재하지 않는다.
- *  2. `API.apiPost('executeOrders', ...)` 호출은 이 파일의 `executeConfirmed()` **단 하나**뿐이고,
- *     그 함수는 `#orderConfirmBtn`(확인 모달의 확인 버튼) click 핸들러에서만 불린다.
- *     그 외에는 어디에서도 참조되지 않으며 `global.OrdersView` 로도 공개하지 않는다.
- *  3. 추가 방어로 `pendingApproval` 토큰을 둔다. 확인 모달을 여는 `openConfirm()` 만 이 값을 채우고,
- *     `executeConfirmed()` 는 값이 없으면 즉시 반환한다. 또 실행 직전에 값을 비워 재진입/더블탭으로
- *     같은 주문이 두 번 나가는 것을 막는다(백엔드에 idempotency 키가 없으므로 프론트에서 막아야 한다).
- *  4. **네이티브 `confirm()`/`alert()` 를 쓰지 않는다.** 네이티브 대화상자는 자동화 테스트를 막고
- *     UX 도 어긋난다 — 확인은 기존 오버레이/시트 패턴을 재사용한 커스텀 모달로만 한다.
- *
- *  5. **승인한 값 == 전송 시점의 값**을 최대한 맞춘다(리뷰 F1). 서버(`executeOrders`)는 실행 시점에
- *     `getRebalancePlan()` 을 **새로 계산**하므로, 화면 스냅샷으로 승인하면 시세갱신/목표비중 변경
- *     때문에 승인값과 실제 주문값이 어긋날 수 있다. 그래서 "주문 실행"을 누르면 모달을 띄우기 **전에**
- *     `rebalancePlan` 을 다시 조회해 화면에 표시됐던 side/qty/amount 와 대조하고,
- *     - 달라진 게 있으면 → 경고와 함께 **최신 값으로** 모달을 렌더해 한 번 더 확인을 받는다.
- *     - 재조회 자체가 실패하면 → **주문을 진행하지 않는다.** 오래된 값으로 전송하지 않는다.
- *  6. 전송이 실패하면(리뷰 F2·F3) 승인 토큰은 이미 소비된 상태다. 모달을 닫지 않고 에러를 띄운 채
- *     확인 버튼을 숨겨, 재시도하려면 반드시 5번 흐름(재조회+재확인)을 처음부터 다시 타게 한다.
- *     네트워크 오류는 "요청이 서버에 도달해 실제로 주문이 나갔을 수도" 있으므로 감사로그를 즉시 재조회한다.
- *
- * 금액 상한은 **서버가 강제한다**(`MAX_ORDER_AMOUNT_PER_ITEM`). 여기서 하는 상한 표시는
- * 사용자 안내일 뿐이며, 프론트 체크를 우회해도 서버가 KIS 호출 전에 차단한다.
+ * 금액/회전율 상한은 **서버가 강제한다**. 여기서의 상한 표시는 안내일 뿐이다.
  */
 (function (global) {
   'use strict';
 
   var $ = function (id) { return document.getElementById(id); };
 
+  var BUY = '매수';
+  var SELL = '매도';
+  var EXPIRY_MARGIN_MS = 15000;   // 만료 15초 전부터는 실행을 막는다(전송 지연 감안)
+
   var state = {
-    plan: [],
+    plan: null,            // rebalancePlan data(객체)
     planLoaded: false,
     planError: null,
-    planFetchedAt: null,   // state.plan 을 받아온 시각 (모달에 "언제 기준 값인지" 표시)
-    selected: {},          // row(문자열 키) -> true
-    limits: null,          // {maxOrderAmountPerItem, defaultMaxOrderAmountPerItem, currency, note}
-    results: null,         // executeOrders 응답
+    planFetchedAt: null,   // Date
+    planUsed: false,       // 이 planId 로 실행을 시도함 → 재조회 전까지 실행 불가
+    sel: {},               // row 키 -> {checked:Boolean, qty:Number}
+    limits: null,          // orderLimits
+    results: null,         // executeOrders data
+    resultsRequested: null,// 결과와 대조할 요청 items(row -> qty)
     log: [],
     logError: null,
     loading: false,
-    verifying: false,      // "주문 실행" 클릭 후 최신 계획을 재조회하는 중
     executing: false,
-    sendFailed: false,     // 전송 실패 상태의 모달(확인 버튼을 다시 누를 수 없게 한다)
-    unknownSend: null      // {at, rows} — 결과를 못 받은 전송(주문이 나갔을 수도 있음)
+    sendFailed: false,
+    unknownSend: null      // {at, rows}
   };
 
-  /**
-   * 확인 모달이 열릴 때만 채워지는 승인 토큰.
-   * `executeConfirmed()` 가 이 값 없이는 아무 것도 하지 않는다 —
-   * 모달을 거치지 않고 실행 함수에 도달하는 경로를 코드 레벨에서 한 번 더 막는 장치.
-   */
   var pendingApproval = null;
+  var tickTimer = null;
 
-  /* ── 포맷터 (app.js 와 같은 규칙) ───────────────────────── */
+  /* ── 포맷터 ─────────────────────────────────────────────── */
 
-  function num(v) {
-    var n = Number(v);
-    return isFinite(n) ? n : 0;
-  }
+  function num(v) { var n = Number(v); return isFinite(n) ? n : 0; }
 
   function won(v) {
     if (v === null || v === undefined || v === '' || !isFinite(Number(v))) return '–';
     return Math.round(Number(v)).toLocaleString('ko-KR');
   }
 
+  function signedWon(v) {
+    if (v === null || v === undefined || v === '' || !isFinite(Number(v))) return '–';
+    var n = Math.round(Number(v));
+    return (n > 0 ? '+' : '') + n.toLocaleString('ko-KR');
+  }
+
   function qtyFmt(v) {
     if (v === null || v === undefined || v === '' || !isFinite(Number(v))) return '–';
     return Number(v).toLocaleString('ko-KR', { maximumFractionDigits: 4 });
+  }
+
+  /** 분수 → '12.3%' */
+  function pct(v, d) {
+    if (v === null || v === undefined || v === '' || !isFinite(Number(v))) return '–';
+    return (Number(v) * 100).toFixed(d === undefined ? 1 : d) + '%';
+  }
+
+  /** 분수 편차 → '+1.2%p' */
+  function pp(v, d) {
+    if (v === null || v === undefined || !isFinite(Number(v))) return '–';
+    var n = Number(v) * 100;
+    return (n > 0 ? '+' : '') + n.toFixed(d === undefined ? 1 : d) + '%p';
   }
 
   function esc(s) {
@@ -86,134 +95,472 @@
     return d.toLocaleString('ko-KR', { hour12: false });
   }
 
+  function mmss(ms) {
+    var s = Math.max(0, Math.floor(ms / 1000));
+    return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+  }
+
   function toast(msg) {
     if (global.Dashboard && global.Dashboard.toast) global.Dashboard.toast(msg);
   }
 
+  var STATUS_LABEL = { ok: '정상', warn: '주의', breach: '이탈' };
+  function statusChip(st) {
+    var s = STATUS_LABEL[st] ? st : 'none';
+    return '<span class="band-chip is-' + s + '">' + esc(STATUS_LABEL[st] || '–') + '</span>';
+  }
+
   /* ── 파생값 ─────────────────────────────────────────────── */
 
+  function items() { return (state.plan && Array.isArray(state.plan.items)) ? state.plan.items : []; }
+  function isDry() {
+    if (state.plan && typeof state.plan.dryRun === 'boolean') return state.plan.dryRun;
+    if (state.limits && typeof state.limits.dryRun === 'boolean') return state.limits.dryRun;
+    return null;   // 모름
+  }
+  function maxQtyOf(p) { var m = num(p.maxQty); return m > 0 ? m : num(p.qty); }
+  function poolOf(p) { return p.pool || (String(p.account) + '-' + (p.market === 'US' ? 'US' : 'KR')); }
+
   function cap() {
-    return state.limits ? num(state.limits.maxOrderAmountPerItem) : 0;
+    var l = (state.plan && state.plan.limits) || state.limits;
+    return l ? num(l.maxOrderAmountPerItem) : 0;
   }
 
-  /** 서버 상한 초과 여부. 상한을 아직 모르면(조회 실패) 초과로 단정하지 않는다. */
-  function overLimit(item) {
-    var c = cap();
-    return c > 0 && num(item.amount) > c;
+  /** 만료 시각(ms). 서버 expiresAt 과 "받은 시각 + ttl" 중 **이른 쪽**(시계 차이에 보수적으로). */
+  function expiryMs() {
+    var p = state.plan;
+    if (!p || !p.planId) return null;
+    var a = Date.parse(p.expiresAt);
+    var b = state.planFetchedAt && p.ttlSec ? state.planFetchedAt.getTime() + num(p.ttlSec) * 1000 : NaN;
+    if (isFinite(a) && isFinite(b)) return Math.min(a, b);
+    if (isFinite(a)) return a;
+    if (isFinite(b)) return b;
+    return null;
+  }
+  function remainingMs() { var e = expiryMs(); return e === null ? null : e - Date.now(); }
+  function planExecutable() {
+    var r = remainingMs();
+    return !!(state.plan && state.plan.planId && !state.planUsed && r !== null && r > EXPIRY_MARGIN_MS);
   }
 
+  /** 체크된(+비활성 아님, 수량>0) 항목을 사용자가 고른 수량으로 복사해 돌려준다. */
   function selectedItems() {
-    return state.plan.filter(function (p) { return state.selected[String(p.row)]; });
-  }
-
-  function totalsOf(items) {
-    var buy = 0, sell = 0;
-    items.forEach(function (p) {
-      if (p.side === '매수') buy += num(p.amount);
-      else sell += num(p.amount);
+    return items().filter(function (p) {
+      var s = state.sel[String(p.row)];
+      return s && s.checked && !p.disabled && s.qty > 0;
+    }).map(function (p) {
+      var c = Object.assign({}, p);
+      c.qty = Math.min(state.sel[String(p.row)].qty, maxQtyOf(p));
+      return c;
     });
-    return { buy: buy, sell: sell, net: buy - sell };
   }
 
-  /**
-   * 승인 대상 1건의 "사용자가 화면에서 확인한 값" 지문.
-   * 이 셋 중 하나라도 달라지면 승인값과 실제 주문값이 어긋나는 것이므로 재확인을 받는다.
-   */
-  function fingerprint(p) {
-    return { row: Number(p.row), name: p.name, side: String(p.side || ''), qty: num(p.qty), amount: num(p.amount) };
+  /** 서버 summarizePlan_ (Rebalance.js) 와 같은 계산 — 체크/수량 변경 시 즉시 재계산. */
+  function summarize(list, ctx) {
+    var s = { count: list.length, buy: 0, sell: 0, cashflowBuy: 0, turnoverAmt: 0, cost: 0, net: {}, turnover: 0,
+      overCap: false, catsAfter: [], usPnl: 0, cgt: 0, usRealizedYtd: 0 };
+    if (!ctx || !ctx.cats) return s;
+    var catVal = {};
+    ctx.cats.forEach(function (c) { catVal[c.name] = c.value; });
+    var cashVal = ctx.cash ? ctx.cash.value : 0;
+    list.forEach(function (c) {
+      var amt = c.qty * c.price, ratio = c.maxQty ? c.qty / c.maxQty : 1;
+      if (c.side === BUY) { s.buy += amt; s.net[c.accountName] = (s.net[c.accountName] || 0) - amt; }
+      else { s.sell += amt; s.net[c.accountName] = (s.net[c.accountName] || 0) + amt; }
+      if (c.side === BUY && c.reason === 'CASHFLOW') s.cashflowBuy += amt; else s.turnoverAmt += amt;
+      s.cost += (c.estCost || 0) * ratio;
+      if (c.market === 'US' && c.side === SELL && c.estPnl !== null && c.estPnl !== undefined) s.usPnl += c.estPnl * ratio;
+      var sign = c.side === BUY ? 1 : -1;
+      if (catVal[c.cat] !== undefined) catVal[c.cat] += sign * amt;
+      cashVal -= sign * amt;
+    });
+    s.turnover = ctx.T > 0 ? s.turnoverAmt / ctx.T : 0;
+    s.overCap = s.turnover > ctx.maxTurnover + 1e-12;
+    s.catsAfter = ctx.cats.map(function (c) {
+      return { name: c.label || c.name, tgt: c.tgt, before: c.value / ctx.T, after: catVal[c.name] / ctx.T, thr: c.thr };
+    });
+    if (ctx.cash) s.catsAfter.push({ name: '현금', tgt: ctx.cash.tgt, before: ctx.cash.value / ctx.T, after: cashVal / ctx.T, thr: 0 });
+    var y = ctx.usRealizedYtd || 0, ded = ctx.cgtDeduction || 0, rate = ctx.cgtRate || 0;
+    s.usRealizedYtd = y;
+    s.cgt = Math.max(0, y + s.usPnl - ded) * rate - Math.max(0, y - ded) * rate;
+    return s;
   }
 
-  function sameFingerprint(a, b) {
-    return !!a && !!b && a.side === b.side && a.qty === b.qty && a.amount === b.amount;
-  }
+  /* ── 상단: 모드·상태·밴드 ───────────────────────────────── */
 
-  function fpText(f) {
-    return f ? (f.side + ' ' + qtyFmt(f.qty) + '주 · ' + won(f.amount) + '원') : '계획에 없음';
+  function renderMode() {
+    var el = $('orderModeBanner');
+    var dry = isDry();
+    if (dry === null) { el.hidden = true; return; }
+    el.hidden = false;
+    el.className = 'mode-banner ' + (dry ? 'is-dry' : 'is-live');
+    el.innerHTML = dry
+      ? '<b>모의 모드 — 실제 주문 안 나감</b><span>실행해도 증권사 주문 API를 호출하지 않고 주문이력에 DRYRUN으로만 기록합니다. ' +
+        '실주문 전환은 화면에서 할 수 없습니다(스크립트 속성에서 사용자가 직접).</span>'
+      : '<b>실주문 모드</b><span>실행하면 실제 증권 계좌로 매수/매도 주문이 전송됩니다.</span>';
   }
-
-  /* ── 계획 렌더 ──────────────────────────────────────────── */
 
   function renderLimitNote() {
     var el = $('orderLimitNote');
-    if (!state.limits) {
+    var c = cap();
+    if (!c) {
       el.textContent = '주문 금액 상한을 불러오지 못했습니다 — 상한은 서버에서 그대로 강제됩니다.';
       el.classList.add('is-warn');
       return;
     }
     el.classList.remove('is-warn');
+    var l = (state.plan && state.plan.limits) || state.limits || {};
     el.innerHTML =
-      '종목 1건당 <b>최대 ' + esc(won(state.limits.maxOrderAmountPerItem)) + '원</b>까지만 자동 승인됩니다. ' +
-      '이 금액을 넘는 항목은 서버가 증권사 주문 API를 호출하기 전에 차단합니다(상한 변경은 앱에서 불가).';
+      '종목당 최대 <b>' + esc(won(c)) + '원</b>' +
+      (l.maxSingleOrderPct !== undefined ? ' · 1건 총자산의 <b>' + esc(pct(l.maxSingleOrderPct, 0)) + '</b>' : '') +
+      (l.maxTurnoverPct !== undefined ? ' · 1회 합계(현금투입 제외) <b>' + esc(pct(l.maxTurnoverPct, 0)) + '</b>' : '') +
+      ' — 넘으면 서버가 주문 API 호출 전에 줄이거나 거부합니다(상한 올리기는 앱에서 불가).';
+  }
+
+  function countdownText() {
+    var p = state.plan;
+    if (!p || !p.planId) return '';
+    if (state.planUsed) return '이 계획은 이미 실행에 사용됐습니다 — 계획을 다시 조회하세요.';
+    var r = remainingMs();
+    if (r === null) return '계획 유효시간을 알 수 없어 실행할 수 없습니다 — 다시 조회하세요.';
+    if (r <= 0) return '계획이 만료됐습니다 — "계획 새로고침"으로 다시 조회하세요.';
+    if (r <= EXPIRY_MARGIN_MS) return '계획이 곧 만료됩니다(' + mmss(r) + ') — 다시 조회 후 실행하세요.';
+    return '계획 유효 ' + mmss(r) + ' 남음 · 계획 ID ' + String(p.planId).slice(0, 8);
+  }
+
+  function renderCountdown() {
+    var el = $('orderCountdown');
+    var t = countdownText();
+    el.hidden = !t;
+    el.textContent = t;
+    el.classList.toggle('is-warn', !!t && !planExecutable());
+    var m = $('orderConfirmCountdown');
+    if (m) { m.textContent = t; m.classList.toggle('is-warn', !planExecutable()); }
+  }
+
+  function marketLine(name, m) {
+    if (!m) return '';
+    var txt = m.open ? '주문 가능' : ('주문 불가 — ' + (m.reason || '장 시간 아님'));
+    if (m.kstWindow) txt += ' (한국시간 ' + m.kstWindow + ')';
+    if (m.note) txt += ' · ' + m.note;
+    return '<div class="plan-kv"><span>' + esc(name) + '</span><b class="' + (m.open ? '' : 'is-muted') + '">' + esc(txt) + '</b></div>';
+  }
+
+  function bandTableHtml(p) {
+    var cats = p.categories || [];
+    if (!cats.length && !p.cashBucket) return '';
+    var rows = cats.map(function (c) {
+      return '<tr>' +
+        '<th scope="row">' + esc(c.label || c.name) + '<span class="band-st">' + statusChip(c.status) + '</span></th>' +
+        '<td>' + esc(pct(c.tgt)) + '</td>' +
+        '<td>' + esc(pct(c.cur)) + '<span class="band-dev">' + esc(pp(c.dev)) + '</span></td>' +
+        '<td>' + esc(pct(num(c.tgt) - num(c.thr))) + '~<br>' + esc(pct(num(c.tgt) + num(c.thr))) + '</td>' +
+        '</tr>';
+    }).join('');
+    var cb = p.cashBucket, cashNote = '';
+    if (cb) {
+      rows += '<tr class="is-cash">' +
+        '<th scope="row">현금 버킷<span class="band-dev">밴드 계산 제외</span></th>' +
+        '<td>' + esc(pct(cb.tgt)) + '</td>' +
+        '<td>' + esc(pct(cb.cur)) + '<span class="band-dev">' + esc(pp(cb.dev)) + '</span></td>' +
+        '<td>–</td></tr>';
+      cashNote = '<p class="order-note">현금 버킷: ' + (num(cb.excess) > 0
+          ? '목표 초과 <b>' + esc(won(cb.excess)) + '원</b>(현금투입 한도)'
+          : (num(cb.excess) < 0 ? '목표 대비 부족 <b>' + esc(won(-num(cb.excess))) + '원</b>' : '목표와 같음')) +
+        (num(cb.cma) > 0 ? ' · CMA ' + esc(won(cb.cma)) + '원 포함(주문에 못 씀 — 이체 필요)' : '') + '</p>';
+    }
+    return '<div class="viz-table-scroll"><table class="viz-table band-table">' +
+      '<thead><tr><th>카테고리·상태</th><th>목표</th><th>현재</th><th>허용 범위</th></tr></thead>' +
+      '<tbody>' + rows + '</tbody></table></div>' + cashNote;
+  }
+
+  function anyBreach(p) {
+    return (p.categories || []).some(function (c) { return c.status === 'breach'; });
+  }
+
+  function renderHead() {
+    var head = $('orderPlanHead');
+    var p = state.plan;
+    if (!p) { head.innerHTML = ''; return; }
+    var h = '';
+
+    // 계획 상태 한 줄 요약
+    if (!p.generated) {
+      h += '<div class="plan-state is-error"><b>계획을 만들 수 없습니다</b>' +
+        (p.errors && p.errors.length ? '<ul>' + p.errors.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul>' : '') +
+        '</div>';
+    } else if (!items().length) {
+      if (anyBreach(p)) {
+        h += '<div class="plan-state is-warn"><b>실행할 주문 없음</b>' +
+          '<span>허용 범위를 벗어난 카테고리가 있지만 후보가 모두 제외됐습니다(소액·잠금·현금부족 등 — 아래 제외 목록 참고).</span></div>';
+      } else {
+        h += '<div class="plan-state is-ok"><b>리밸런싱 불필요 — 모든 카테고리가 허용 범위 안</b>' +
+          '<span>지금은 거래하지 않는 것이 원칙입니다.</span></div>';
+      }
+    }
+
+    // 밴드 상태 표
+    h += bandTableHtml(p);
+
+    // 계좌 현금·시장·쿨다운
+    var kv = '';
+    if (p.cash) {
+      var c = p.cash;
+      kv += '<div class="plan-kv"><span>주문가능 현금</span><b>위탁 ' + esc(won(c['위탁'])) + '원 · ISA ' + esc(won(c.ISA)) + '원' +
+        (c.USD ? ' · USD $' + esc(Number(c.USD).toFixed(2)) : '') + '</b></div>';
+      if (num(c.CMA) > 0) kv += '<div class="plan-kv"><span>CMA</span><b>' + esc(won(c.CMA)) + '원 (주문 불가 — 이체 필요)</b></div>';
+    }
+    if (p.minOrder) kv += '<div class="plan-kv"><span>최소 주문금액</span><b>' + esc(won(p.minOrder)) + '원</b></div>';
+    if (p.market) { kv += marketLine('국내', p.market.KR); kv += marketLine('미국', p.market.US); }
+    var cd = p.cooldown;
+    if (cd) {
+      kv += '<div class="plan-kv"><span>매도 쿨다운</span><b class="' + (cd.active ? 'is-warnc' : '') + '">' +
+        (cd.active
+          ? '진행 중 D-' + esc(cd.daysLeft) + ' — 매도 후보는 기본 해제(심한 이탈은 예외)'
+          : '없음') +
+        (cd.lastDate ? ' · 마지막 매도 리밸런싱 ' + esc(cd.lastDate) + (cd.daysSince !== null && cd.daysSince !== undefined ? '(' + esc(cd.daysSince) + '일 전)' : '') : '') +
+        '</b></div>';
+    }
+    if (kv) h += '<div class="plan-kvs">' + kv + '</div>';
+
+    // 계좌 간 부족 안내
+    (p.shortageHints || []).forEach(function (s) {
+      h += '<div class="plan-alert is-info">' + esc(s.message || (s.pool + ' 부족 — 약 ' + won(s.amount) + '원 입금 시 해소')) + '</div>';
+    });
+
+    // 잠금 중
+    var locked = (p.lockedRows || []);
+    if (locked.length) {
+      h += '<div class="plan-alert">주문 잠금 중인 종목 ' + locked.length + '건(row ' + locked.map(esc).join(', ') + ') — 체결/실잔고 반영 전이라 계획에서 제외됩니다. ' +
+        '수동 해제는 설정 탭.</div>';
+    }
+
+    // 경고 전부 노출
+    var w = p.warnings || [];
+    if (w.length) {
+      h += '<div class="plan-alerts"><div class="plan-alerts-title">경고 ' + w.length + '건</div>' +
+        w.map(function (x) { return '<div class="plan-alert">' + esc(x) + '</div>'; }).join('') + '</div>';
+    }
+
+    head.innerHTML = h;
+  }
+
+  /* ── 항목 ───────────────────────────────────────────────── */
+
+  function tag(text, cls) { return '<span class="otag' + (cls ? ' ' + cls : '') + '">' + esc(text) + '</span>'; }
+
+  function sellCheckedInPool(pool) {
+    return items().some(function (q) {
+      var s = state.sel[String(q.row)];
+      return q.side === SELL && poolOf(q) === pool && !q.disabled && s && s.checked && s.qty > 0;
+    });
   }
 
   function planRowHtml(p) {
     var key = String(p.row);
-    var isBuy = p.side === '매수';
-    var over = overLimit(p);
+    var s = state.sel[key] || { checked: false, qty: 0 };
+    var isBuy = p.side === BUY;
+    var maxQ = maxQtyOf(p);
+    var qty = s.qty || maxQ;
+    var amt = qty * num(p.price);
+    var over = cap() > 0 && amt > cap();
+    var dis = !!p.disabled;
+
+    var tags = tag(p.reasonLabel || p.reason || '', p.reason === 'CASHFLOW' ? 'is-cf' : (p.reason === 'FULL_EXIT' ? 'is-exit' : 'is-band')) +
+      tag(p.accountName || ('계좌 ' + p.account)) +
+      (p.market === 'US' ? tag('미국') : '');
+    if (p.cooldown && p.cooldown.active) {
+      tags += tag('쿨다운 D-' + p.cooldown.daysLeft + (p.cooldown.exempt
+        ? (p.cooldown.exemptReason === 'SEVERE' ? ' · 심한 이탈 예외' : (p.cooldown.exemptReason === 'CASH_FUNDED' ? ' · 현금 매수 예외' : ' · 예외')) : ''), 'is-cool');
+    }
+    if (p.needsSellFunding) tags += tag('매도대금 필요', 'is-fund');
+    if (p.fullExit) tags += tag('전량매도 — 실행 시 별도 확인', 'is-exit');
+
+    var lines = [];
+    if (dis) lines.push('<span class="order-row-warn">선택 불가: ' + esc(p.disabledReason || '비활성') + '</span>');
+    if (p.needsSellFunding && !sellCheckedInPool(poolOf(p)) && !dis) {
+      lines.push('<span class="order-row-warn">같은 계좌 매도가 선택되지 않았습니다 — 현금이 모자라면 서버가 줄이거나 건너뜁니다.</span>');
+    }
+    if (over) lines.push('<span class="order-row-warn">종목당 상한 초과 — 서버가 줄이거나 차단합니다.</span>');
+    if (p.sheetMismatch) lines.push('<span class="order-row-note">시트 O열(' + esc(signedWon(p.sheetQty)) + '주)과 방향이 다릅니다 — 계획은 실잔고 기준입니다.</span>');
+    (p.notes || []).forEach(function (n) { lines.push('<span class="order-row-note">' + esc(n) + '</span>'); });
+    (p.warnings || []).forEach(function (n) { lines.push('<span class="order-row-note is-warn">' + esc(n) + '</span>'); });
+
     return '' +
-      '<label class="order-row' + (over ? ' is-over' : '') + '">' +
-        '<input type="checkbox" class="order-check" data-row="' + esc(key) + '"' +
-          (state.selected[key] ? ' checked' : '') + '>' +
-        '<span class="order-row-body">' +
-          '<span class="order-row-top">' +
+      '<div class="order-row' + (dis ? ' is-disabled' : '') + (over ? ' is-over' : '') + '" data-row="' + esc(key) + '">' +
+        '<input type="checkbox" class="order-check" aria-label="' + esc(p.name) + ' 선택" data-row="' + esc(key) + '"' +
+          (s.checked && !dis ? ' checked' : '') + (dis || state.executing ? ' disabled' : '') + '>' +
+        '<div class="order-row-body">' +
+          '<div class="order-row-top">' +
             '<span class="order-row-name">' + esc(p.name) + '</span>' +
             '<span class="badge ' + (isBuy ? 'buy' : 'sell') + '">' + esc(p.side) + '</span>' +
-          '</span>' +
-          '<span class="order-row-meta">' +
-            '<span>' + esc(qtyFmt(p.qty)) + '주 × ' + esc(won(p.price)) + '원</span>' +
-            '<span class="order-row-amt">약 ' + esc(won(p.amount)) + '원</span>' +
-          '</span>' +
-          '<span class="order-row-meta order-row-faint">' +
-            '<span>row ' + esc(p.row) + ' · ' + esc(p.code) + ' · ' + esc(p.market) + '</span>' +
-            '<span>계좌 ' + esc(p.account) + '</span>' +
-          '</span>' +
-          (over
-            ? '<span class="order-row-warn">상한 초과 — 선택해도 서버가 차단합니다(주문되지 않음).</span>'
-            : '') +
-        '</span>' +
-      '</label>';
+          '</div>' +
+          '<div class="otags">' + tags + '</div>' +
+          '<div class="order-qty">' +
+            '<label class="order-qty-field"><span class="sr-only">' + esc(p.name) + ' 수량</span>' +
+              '<input type="number" class="order-qty-input" inputmode="numeric" step="1" min="1" max="' + esc(maxQ) + '"' +
+              ' value="' + esc(qty) + '" data-row="' + esc(key) + '"' + (dis || state.executing ? ' disabled' : '') + '>' +
+              '<span>주</span></label>' +
+            '<span class="order-qty-max">최대 ' + esc(qtyFmt(maxQ)) + '주(줄이기만)</span>' +
+            '<span class="order-row-amt">약 ' + esc(won(amt)) + '원</span>' +
+          '</div>' +
+          '<div class="order-row-meta">' +
+            '<span>현재가 ' + esc(won(p.price)) + '원 · 예상 지정가 ' + esc(won(p.limitPrice)) + '원' + (p.market === 'US' ? '(환산)' : '') + '</span>' +
+          '</div>' +
+          '<div class="order-row-meta">' +
+            '<span>예상비용 ' + esc(won(p.estCost)) + '원' +
+              (p.costDetail && num(p.costDetail.tax) ? '(세금 ' + esc(won(p.costDetail.tax)) + ')' : '') +
+              (p.estPnl !== null && p.estPnl !== undefined ? ' · 예상 실현손익 ' + esc(signedWon(p.estPnl)) + '원' : '') +
+              (num(p.estCgt) > 0 ? ' · 해외 양도세 +' + esc(won(p.estCgt)) + '원' : '') +
+            '</span>' +
+          '</div>' +
+          '<div class="order-row-meta order-row-faint">' +
+            '<span>종목 ' + esc(pp(p.dev)) + '(허용 ±' + esc(pct(p.thr)) + 'p)' +
+              (p.cat ? ' · ' + esc(p.cat) + ' ' + esc(pp(p.catDev)) + '(허용 ±' + esc(pct(p.catThr)) + 'p)' : '') + '</span>' +
+            '<span>보유 ' + esc(qtyFmt(p.holdQty)) + '주</span>' +
+          '</div>' +
+          lines.join('') +
+        '</div>' +
+      '</div>';
+  }
+
+  function excludedHtml(p) {
+    var ex = (p && p.excluded) || [];
+    if (!ex.length) return '';
+    return '<details class="excluded"><summary>제외된 후보 ' + ex.length + '건</summary>' +
+      ex.map(function (e) {
+        return '<div class="ex-row"><span>' + esc(e.name) + ' · ' + esc(e.side || '') + (e.qty ? ' ' + esc(qtyFmt(e.qty)) + '주' : '') +
+          ' — ' + esc(e.reason) + '</span>' +
+          (e.locked ? '<button type="button" class="link-btn ex-unlock" data-row="' + esc(e.row) + '" data-name="' + esc(e.name) + '">잠금 해제…</button>' : '') +
+          '</div>';
+      }).join('') + '</details>';
   }
 
   function renderPlan() {
     var list = $('orderPlanList');
+    renderMode();
+    renderLimitNote();
 
     if (state.planError) {
+      $('orderPlanHead').innerHTML = '';
       list.innerHTML = '<div class="empty">계획을 불러오지 못했습니다: ' + esc(state.planError) + '</div>';
     } else if (!state.planLoaded) {
-      list.innerHTML = '<div class="empty">불러오는 중…</div>';
-    } else if (!state.plan.length) {
-      list.innerHTML = '<div class="empty">리밸런싱이 필요한 항목이 없습니다.</div>';
+      $('orderPlanHead').innerHTML = '';
+      list.innerHTML = '<div class="empty">불러오는 중… (증권사 실잔고를 조회하므로 몇 초 걸립니다)</div>';
     } else {
-      list.innerHTML = state.plan.map(planRowHtml).join('');
+      renderHead();
+      list.innerHTML = items().length ? items().map(planRowHtml).join('') : '';
     }
-
+    $('orderExcluded').innerHTML = state.plan && !state.planError ? excludedHtml(state.plan) : '';
+    $('orderToolbar').hidden = !items().length;
+    renderCountdown();
     renderSummary();
   }
 
   function renderSummary() {
-    var items = selectedItems();
+    var list = selectedItems();
     var box = $('orderSummary');
     var btn = $('orderExecBtn');
+    var ctx = state.plan && state.plan.summaryCtx;
+    var s = summarize(list, ctx);
+    var dry = isDry();
 
-    btn.disabled = state.executing || state.verifying || items.length === 0;
-    btn.textContent = state.executing
-      ? '전송 중…'
-      : state.verifying
-        ? '최신 계획 확인 중…'
-        : (items.length ? '주문 실행 (' + items.length + '건)' : '주문 실행');
+    var blocked = !list.length || s.overCap || !planExecutable() || state.loading || state.executing;
+    btn.disabled = blocked;
+    btn.classList.toggle('btn-danger', dry !== true);
+    btn.classList.toggle('btn-primary', dry === true);
+    btn.textContent = state.executing ? '전송 중…'
+      : (!items().length ? '실행할 주문 없음'
+      : (s.overCap ? '회전율 상한 초과 — 선택을 줄이세요'
+      : (!planExecutable() ? '계획 재조회 필요'
+      : (list.length ? (dry ? '모의 실행 (' + list.length + '건)' : '실주문 실행 (' + list.length + '건)') : '선택된 항목 없음'))));
 
-    if (!items.length) { box.hidden = true; box.innerHTML = ''; return; }
+    if (!items().length || !ctx) { box.hidden = true; box.innerHTML = ''; return; }
 
-    var t = totalsOf(items);
-    var overCount = items.filter(overLimit).length;
+    var maxT = num(ctx.maxTurnover);
+    var h = '<div class="order-summary-row"><span>선택</span><b>' + s.count + '건</b></div>' +
+      '<div class="order-summary-row"><span>매도 합계</span><b>' + esc(won(s.sell)) + '원</b></div>' +
+      '<div class="order-summary-row"><span>매수 합계</span><b>' + esc(won(s.buy)) + '원</b></div>';
+    if (s.cashflowBuy) h += '<div class="order-summary-row"><span>└ 현금투입 매수(회전율 제외)</span><b>' + esc(won(s.cashflowBuy)) + '원</b></div>';
+    Object.keys(s.net).forEach(function (k) {
+      h += '<div class="order-summary-row"><span>순현금 변화 · ' + esc(k) + '</span><b>' + esc(signedWon(s.net[k])) + '원</b></div>';
+    });
+    h += '<div class="order-summary-row' + (s.overCap ? ' is-warn' : '') + '"><span>회전율(현금투입 제외) / 상한</span><b>' +
+      esc(pct(s.turnover, 2)) + ' / ' + esc(pct(maxT, 0)) + (s.overCap ? ' 초과 — 실행 시 전체 거부' : '') + '</b></div>' +
+      '<div class="order-summary-row"><span>예상 비용(수수료·세금·환전)</span><b>' + esc(won(s.cost)) + '원</b></div>';
+    if (s.usPnl || s.usRealizedYtd) {
+      h += '<div class="order-summary-row"><span>올해 해외 실현이익(추정) / 공제</span><b>' + esc(won(s.usRealizedYtd + s.usPnl)) + ' / ' + esc(won(ctx.cgtDeduction)) + '원</b></div>';
+    }
+    if (s.cgt > 0) h += '<div class="order-summary-row is-warn"><span>이번 매도로 늘어날 해외 양도세(추정)</span><b>' + esc(won(s.cgt)) + '원</b></div>';
+
+    h += '<div class="viz-table-scroll"><table class="viz-table after-table"><thead><tr><th>카테고리</th><th>목표</th><th>실행 전</th><th>실행 후(추정)</th></tr></thead><tbody>' +
+      s.catsAfter.map(function (c) {
+        var outside = c.thr > 0 && Math.abs(c.after - c.tgt) > c.thr;
+        return '<tr><th scope="row">' + esc(c.name) + '</th><td>' + esc(pct(c.tgt)) + '</td><td>' + esc(pct(c.before)) +
+          '</td><td' + (outside ? ' class="is-warnc"' : '') + '>' + esc(pct(c.after)) + '</td></tr>';
+      }).join('') + '</tbody></table></div>' +
+      '<p class="viz-note">실행 후 비중은 총자산 불변·체결 가정의 추정치입니다. 실제 수량·지정가는 주문 직전 호가로 다시 정해지고 줄어들 수 있습니다.</p>';
+
     box.hidden = false;
-    box.innerHTML =
-      '<div class="order-summary-row"><span>선택</span><b>' + items.length + '건</b></div>' +
-      '<div class="order-summary-row"><span>매수 합계</span><b>' + esc(won(t.buy)) + '원</b></div>' +
-      '<div class="order-summary-row"><span>매도 합계</span><b>' + esc(won(t.sell)) + '원</b></div>' +
-      (overCount
-        ? '<div class="order-summary-row is-warn"><span>상한 초과</span><b>' + overCount + '건 (차단 예정)</b></div>'
-        : '');
+    box.innerHTML = h;
+  }
+
+  /* ── 선택 조작 ───────────────────────────────────────────── */
+
+  function resetSelection() {
+    state.sel = {};
+    items().forEach(function (p) {
+      state.sel[String(p.row)] = { checked: !!p.checked && !p.disabled, qty: maxQtyOf(p) };
+    });
+  }
+
+  /** 매도 해제 후 같은 풀의 매도가 하나도 안 남으면 needsSellFunding 매수를 함께 해제한다. */
+  function cascadeSellUncheck(p) {
+    if (p.side !== SELL) return;
+    var pool = poolOf(p);
+    if (sellCheckedInPool(pool)) return;
+    var n = 0;
+    items().forEach(function (q) {
+      var s = state.sel[String(q.row)];
+      if (q.side === BUY && q.needsSellFunding && poolOf(q) === pool && s && s.checked) { s.checked = false; n++; }
+    });
+    if (n) toast('같은 계좌 매도를 모두 해제해 매도대금이 필요한 매수 ' + n + '건도 함께 해제했습니다.');
+  }
+
+  function onCheck(row, checked) {
+    var p = items().filter(function (x) { return String(x.row) === row; })[0];
+    if (!p || p.disabled) return;
+    var s = state.sel[row] || (state.sel[row] = { checked: false, qty: maxQtyOf(p) });
+    s.checked = checked;
+    if (checked && !(s.qty > 0)) s.qty = maxQtyOf(p);
+    if (!checked) cascadeSellUncheck(p);
+    setExecNotice(null);
+    renderPlanListOnly();
+  }
+
+  function onQty(row, raw) {
+    var p = items().filter(function (x) { return String(x.row) === row; })[0];
+    if (!p || p.disabled) return;
+    var maxQ = maxQtyOf(p);
+    var v = Math.floor(Number(raw));
+    if (!isFinite(v) || v < 0) v = 0;
+    if (v > maxQ) { v = maxQ; toast('수량은 계획 수량(' + maxQ + '주) 이하로 줄이기만 할 수 있습니다.'); }
+    var s = state.sel[row] || (state.sel[row] = { checked: false, qty: maxQ });
+    if (v === 0) {
+      s.qty = maxQ;
+      if (s.checked) { s.checked = false; cascadeSellUncheck(p); toast('수량 0 — 선택을 해제했습니다.'); }
+    } else {
+      s.qty = v;
+    }
+    setExecNotice(null);
+    renderPlanListOnly();
+  }
+
+  /** 항목 목록과 요약만 다시 그린다(포커스 손실 최소화를 위해 상단은 건드리지 않음). */
+  function renderPlanListOnly() {
+    var list = $('orderPlanList');
+    list.innerHTML = items().map(planRowHtml).join('');
+    renderSummary();
   }
 
   /* ── 확인 모달 ──────────────────────────────────────────── */
@@ -224,277 +571,266 @@
     el.textContent = msg || '';
   }
 
-  /**
-   * "주문 실행" 버튼의 핸들러. **여기서 주문이 나가지 않는다.**
-   *
-   * 서버는 실행 시점에 계획을 새로 계산하므로(F1), 모달을 띄우기 전에 `rebalancePlan` 을 다시 받아
-   * 화면에 표시됐던 값과 대조한다. 재조회에 실패하면 오래된 값으로 진행하지 않고 **막는다**.
-   */
-  async function requestConfirm() {
-    if (state.executing || state.verifying) return;
-    if (state.loading) { toast('계획을 불러오는 중입니다. 잠시 후 다시 눌러주세요.'); return; }
-
-    var items = selectedItems();
-    if (!items.length) { toast('선택된 항목이 없습니다.'); return; }
-
-    // 사용자가 화면에서 보고 고른 값(스냅샷). 재조회 결과는 이것과 대조한다.
-    var before = {};
-    items.forEach(function (p) { before[String(p.row)] = fingerprint(p); });
-    var keys = Object.keys(before);
-
-    setExecNotice(null);
-    state.verifying = true;
-    state.loading = true;
-    $('orderReloadBtn').disabled = true;
-    renderSummary();
-
-    var fresh;
-    try {
-      fresh = await API.apiGet('rebalancePlan');
-    } catch (e) {
-      // 최신 계획을 모르는 채로는 절대 전송하지 않는다.
-      setExecNotice('최신 계획을 확인할 수 없어 주문을 진행하지 않습니다 — ' + e.message +
-        ' 잠시 후 “계획 새로고침”으로 다시 시도해주세요.');
-      toast('최신 계획을 확인할 수 없어 주문을 진행하지 않습니다.');
-      return;
-    } finally {
-      state.verifying = false;
-      state.loading = false;
-      $('orderReloadBtn').disabled = false;
+  /** "실행" 버튼 — **여기서 주문이 나가지 않는다.** 검사 후 확인 모달만 연다. */
+  function requestConfirm() {
+    if (state.executing || state.loading) return;
+    if (!planExecutable()) {
+      setExecNotice(state.planUsed
+        ? '이 계획은 이미 실행에 사용됐습니다. "계획 새로고침"으로 다시 조회하세요.'
+        : '계획이 만료됐거나 곧 만료됩니다 — 주문하지 않았습니다. "계획 새로고침"으로 다시 조회하세요.');
       renderSummary();
-    }
-
-    applyPlan(fresh);            // state.plan/planFetchedAt 갱신 + 사라진 row 선택 해제
-    renderPlan();
-
-    // 재조회 결과 기준으로 승인 대상과 변경점을 다시 만든다.
-    var after = {};
-    state.plan.forEach(function (p) {
-      if (before[String(p.row)]) after[String(p.row)] = fingerprint(p);
-    });
-
-    var changes = {};            // row 키 -> {before, after|null}
-    var changedCount = 0, removedCount = 0;
-    keys.forEach(function (k) {
-      if (sameFingerprint(before[k], after[k])) return;
-      changes[k] = { before: before[k], after: after[k] || null };
-      changedCount++;
-      if (!after[k]) removedCount++;
-    });
-
-    var liveItems = state.plan.filter(function (p) { return after[String(p.row)]; });
-    if (!liveItems.length) {
-      setExecNotice('선택했던 항목이 최신 계획에서 모두 사라졌습니다 — 주문하지 않았습니다. 계획을 다시 확인해주세요.');
-      toast('최신 계획에 해당 항목이 없어 주문을 진행하지 않습니다.');
       return;
     }
-
-    openConfirm(liveItems, changes, changedCount, removedCount);
+    var list = selectedItems();
+    if (!list.length) { toast('선택된 항목이 없습니다.'); return; }
+    var s = summarize(list, state.plan.summaryCtx);
+    if (s.overCap) { setExecNotice('회전율 상한을 넘어 서버가 전체를 거부합니다 — 선택을 줄이세요.'); return; }
+    openConfirm(list, s);
   }
 
-  /** 확인 모달을 **최신 계획 값으로** 렌더한다. `requestConfirm()` 에서만 호출된다. */
-  function openConfirm(items, changes, changedCount, removedCount) {
+  function openConfirm(list, s) {
+    var dry = state.plan.dryRun === true;
     pendingApproval = {
-      rows: items.map(function (p) { return Number(p.row); }),
-      count: items.length
+      planId: state.plan.planId,
+      dryRun: dry,
+      body: list.map(function (p) {
+        var it = { row: Number(p.row), side: p.side, qty: p.qty };
+        if (p.fullExit) it.confirmFullExit = true;   // 모달의 전량매도 확인 체크를 모두 해야만 전송 가능
+        return it;
+      }),
+      names: list.map(function (p) { return { row: Number(p.row), name: p.name, side: p.side, qty: p.qty }; }),
+      fullExitRows: list.filter(function (p) { return p.fullExit; }).map(function (p) { return String(p.row); })
     };
 
-    var banner = $('orderConfirmChanged');
-    if (changedCount) {
-      banner.hidden = false;
-      banner.innerHTML =
-        '<b>계획이 갱신되었습니다 — 아래 값으로 다시 확인해주세요.</b><br>' +
-        '방금 다시 조회한 계획에서 ' + changedCount + '건이 조금 전 화면에 표시됐던 값과 달라졌습니다' +
-        (removedCount ? ' (그중 ' + removedCount + '건은 계획에서 빠져 주문 대상에서 제외했습니다)' : '') + '.';
-    } else {
-      banner.hidden = true;
-      banner.innerHTML = '';
-    }
+    $('orderConfirmTitle').textContent = dry ? '모의 실행 — 실제 주문 안 나감' : '실제 주문을 전송합니다';
+    var warn = $('orderConfirmWarn');
+    warn.className = dry ? 'sheet-info' : 'sheet-warn';
+    warn.innerHTML = dry
+      ? '<b>모의 모드입니다. 실제 주문은 전송되지 않습니다.</b><br>증권사 주문 API를 호출하지 않고 주문이력에 DRYRUN으로만 기록합니다. ' +
+        '단, 실행한 종목은 그날 주문 잠금이 걸립니다(설정 탭에서 해제 가능).'
+      : '<b>모의투자가 아닙니다.</b> 확인을 누르면 <b>실제 증권 계좌로 매수/매도 주문이 즉시 전송</b>되며 취소할 수 없습니다.';
 
-    var t = totalsOf(items);
-    $('orderConfirmList').innerHTML = items.map(function (p) {
-      var ch = changes[String(p.row)];
-      return '<div class="confirm-row' + (overLimit(p) ? ' is-over' : '') + (ch ? ' is-changed' : '') + '">' +
-        '<span class="confirm-side ' + (p.side === '매수' ? 'buy' : 'sell') + '">' + esc(p.side) + '</span>' +
-        '<span class="confirm-name">' + esc(p.name) + '</span>' +
+    $('orderConfirmList').innerHTML = list.map(function (p) {
+      return '<div class="confirm-row' + (p.fullExit ? ' is-changed' : '') + '">' +
+        '<span class="confirm-side ' + (p.side === BUY ? 'buy' : 'sell') + '">' + esc(p.side) + '</span>' +
+        '<span class="confirm-name">' + esc(p.name) + '<span class="confirm-sub">' + esc(p.reasonLabel || '') + ' · ' + esc(p.accountName || '') + '</span></span>' +
         '<span class="confirm-qty">' + esc(qtyFmt(p.qty)) + '주</span>' +
-        '<span class="confirm-amt">' + esc(won(p.amount)) + '원</span>' +
+        '<span class="confirm-amt">' + esc(won(p.qty * num(p.price))) + '원</span>' +
         '</div>' +
-        (ch
-          ? '<div class="confirm-prev">변경됨 — 조금 전 표시값: ' + esc(fpText(ch.before)) + '</div>'
+        (p.fullExit
+          ? '<label class="confirm-exit"><input type="checkbox" class="confirm-exit-check" data-row="' + esc(p.row) + '">' +
+            '<span>목표비중 0% — <b>' + esc(p.name) + ' 전량매도</b>가 의도한 것이 맞습니다(시트 입력 오류가 아님).</span></label>'
           : '');
     }).join('');
 
     $('orderConfirmTotals').innerHTML =
-      '<div class="order-summary-row"><span>총 ' + items.length + '건</span>' +
-      '<b>매수 ' + esc(won(t.buy)) + '원 · 매도 ' + esc(won(t.sell)) + '원</b></div>';
+      '<div class="order-summary-row"><span>총 ' + list.length + '건</span><b>매도 ' + esc(won(s.sell)) + '원 · 매수 ' + esc(won(s.buy)) + '원</b></div>' +
+      '<div class="order-summary-row"><span>회전율 / 상한</span><b>' + esc(pct(s.turnover, 2)) + ' / ' + esc(pct(state.plan.summaryCtx.maxTurnover, 0)) + '</b></div>' +
+      '<div class="order-summary-row"><span>예상 비용</span><b>' + esc(won(s.cost)) + '원</b></div>';
 
     $('orderConfirmFresh').textContent =
-      '위 값은 ' + when(state.planFetchedAt && state.planFetchedAt.toISOString()) + ' 에 다시 조회한 계획 기준입니다. ' +
-      '서버는 전송 시점의 계획으로 한 번 더 계산해 주문합니다.';
-
-    $('orderConfirmLimit').textContent = state.limits
-      ? '종목당 상한 ' + won(state.limits.maxOrderAmountPerItem) + '원. 초과 항목은 전송되지 않고 차단 결과로만 기록됩니다.'
+      '위 수량은 ' + when(state.planFetchedAt && state.planFetchedAt.toISOString()) + '에 받은 계획(ID ' + String(state.plan.planId).slice(0, 8) +
+      ') 기준이며 이 수량 그대로 전송됩니다. 지정가는 주문 직전 호가로 다시 정하고, 가격이 계획 대비 크게 변했거나 ' +
+      '현금·상한이 부족하면 서버가 그 건을 줄이거나 건너뜁니다. "접수"는 체결이 아닙니다.';
+    $('orderConfirmLimit').textContent = cap()
+      ? '종목당 상한 ' + won(cap()) + '원 — 넘는 항목은 서버가 주문 API 호출 전에 줄이거나 차단합니다.'
       : '주문 금액 상한을 확인하지 못했습니다. 서버 상한은 그대로 적용됩니다.';
 
     resetConfirmButtons();
-
     var err = $('orderConfirmError');
     err.hidden = true;
     err.innerHTML = '';
-
+    renderCountdown();
     $('orderConfirmOverlay').hidden = false;
     $('orderCancelBtn').focus();
   }
 
-  /** 확인/취소 버튼을 "아직 전송 전" 상태로 되돌린다. */
+  function fullExitConfirmed() {
+    if (!pendingApproval) return false;
+    return pendingApproval.fullExitRows.every(function (r) {
+      var cb = document.querySelector('.confirm-exit-check[data-row="' + r + '"]');
+      return cb && cb.checked;
+    });
+  }
+
+  function updateConfirmBtn() {
+    var ok = $('orderConfirmBtn');
+    if (state.sendFailed || state.executing) return;
+    ok.disabled = !pendingApproval || !fullExitConfirmed() || !planExecutable();
+    var dry = pendingApproval && pendingApproval.dryRun;
+    ok.textContent = dry ? '모의 실행합니다(주문 안 나감)' : '네, 실제 주문을 전송합니다';
+    ok.classList.toggle('btn-danger', !dry);
+    ok.classList.toggle('btn-primary', !!dry);
+  }
+
   function resetConfirmButtons() {
     state.sendFailed = false;
     var ok = $('orderConfirmBtn');
     var cancel = $('orderCancelBtn');
     ok.hidden = false;
-    ok.disabled = false;
     cancel.disabled = false;
     cancel.textContent = '취소';
+    updateConfirmBtn();
   }
 
   function closeConfirm() {
-    pendingApproval = null;      // 승인 토큰은 모달을 벗어나는 순간 무효화한다.
+    pendingApproval = null;
     $('orderConfirmOverlay').hidden = true;
     resetConfirmButtons();
   }
 
   /**
-   * 실주문 전송 — **확인 모달의 확인 버튼에서만 호출된다.**
-   * 이 함수 밖에서는 `executeOrders` 를 호출하는 코드가 존재하지 않는다.
+   * 주문 전송 — **확인 모달의 확인 버튼에서만 호출된다.**
    */
   async function executeConfirmed() {
     if (state.executing) return;
     var approval = pendingApproval;
-    // 확인 모달을 거치지 않았거나 이미 소비된 승인이면 아무 것도 하지 않는다.
-    if (!approval || !approval.rows || !approval.rows.length) { closeConfirm(); return; }
-
-    pendingApproval = null;      // 더블탭/재진입으로 같은 주문이 두 번 나가지 않게 즉시 소비.
-    state.executing = true;
-    $('orderConfirmBtn').disabled = true;
-    $('orderCancelBtn').disabled = true;
-    renderSummary();
-
-    try {
-      // approvedRows 는 계약상 **반드시 배열**(라우터가 .map(Number) 호출).
-      var results = await API.apiPost('executeOrders', { approvedRows: approval.rows });
-      state.results = results || [];
-      $('orderConfirmOverlay').hidden = true;
-      resetConfirmButtons();
-      state.selected = {};
-      state.unknownSend = null;
-      renderLogWarn();
-      renderResults();
-      toast('주문 요청이 처리됐습니다. 결과를 확인하세요.');
-      loadPlan(true);
-      loadLog();
-    } catch (e) {
-      // 토큰이 없어 fetch 전에 실패한 경우를 빼면, 요청이 서버에 도달해 **주문이 실제로 나갔을 수도** 있다.
-      // (백엔드는 이런 예외도 감사로그에 남긴다 — docs/api-contract.md "실주문 안전장치")
-      var maybeSent = !(e && e.code === 'no_token');
-
-      if (maybeSent) {
-        state.unknownSend = { at: new Date(), rows: approval.rows.slice() };
-        renderLogWarn();
-        loadLog();               // 사용자가 확인해야 할 바로 그 정보를 즉시 갱신한다.
-      }
-
-      // 승인 토큰은 이미 소비됐다. 확인 버튼을 다시 누르면 아무 일도 안 일어나는 것처럼 보이므로
-      // 버튼을 숨기고, 재시도는 "주문 실행"부터 다시(= 계획 재조회부터) 타도록 안내한다.
+    if (!approval || !approval.body || !approval.body.length) { closeConfirm(); return; }
+    if (!fullExitConfirmed()) { toast('전량매도 확인 항목을 체크해야 합니다.'); return; }
+    // 실행 직전 재확인: 만료됐거나 곧 만료면 보내지 않는다(서버도 거부하지만 planId 를 헛되이 소진하지 않게).
+    if (!planExecutable() || approval.planId !== (state.plan && state.plan.planId)) {
+      pendingApproval = null;
       state.sendFailed = true;
       $('orderConfirmBtn').hidden = true;
       $('orderCancelBtn').textContent = '닫기';
+      var e0 = $('orderConfirmError');
+      e0.hidden = false;
+      e0.innerHTML = '<b>계획이 만료됐습니다 — 주문은 전송되지 않았습니다.</b><br>창을 닫고 "계획 새로고침" 후 다시 선택하세요.';
+      renderPlan();
+      return;
+    }
 
+    pendingApproval = null;      // 즉시 소비
+    state.executing = true;
+    state.planUsed = true;       // 시도 즉시 planId 소진(서버 계약) → 재조회 전까지 재실행 불가
+    $('orderConfirmBtn').disabled = true;
+    $('orderCancelBtn').disabled = true;
+    renderPlan();
+
+    var requested = {};
+    approval.body.forEach(function (it) { requested[String(it.row)] = it.qty; });
+
+    try {
+      var data = await API.apiPost('executeOrders', { planId: approval.planId, items: approval.body });
+      state.results = data || { ok: false, error: '빈 응답', results: [] };
+      state.resultsRequested = requested;
+      $('orderConfirmOverlay').hidden = true;
+      resetConfirmButtons();
+      state.unknownSend = null;
+      renderLogWarn();
+      renderResults();
+      toast(data && data.ok ? (data.dryRun ? '모의 실행이 끝났습니다. 결과를 확인하세요.' : '주문 요청이 처리됐습니다. 결과를 확인하세요.')
+        : '요청이 거부되었거나 일부 실패했습니다. 결과를 확인하세요.');
+      $('orderResultCard').scrollIntoView && $('orderResultCard').scrollIntoView({ block: 'start', behavior: 'smooth' });
+    } catch (e) {
+      // 서버가 JSON 으로 명확히 거부(라우터 검증) → 주문 0건. 토큰 없음 → fetch 전 실패.
+      // 그 밖(네트워크 오류·타임아웃·비JSON 응답)은 요청이 서버에 도달해 **주문이 나갔을 수도** 있다.
+      var notSent = (e && e.code === 'no_token') || (e && e.serverRejected);
+      if (!notSent) {
+        state.unknownSend = { at: new Date(), rows: approval.body.map(function (it) { return it.row; }) };
+        renderLogWarn();
+      }
+      state.sendFailed = true;
+      $('orderConfirmBtn').hidden = true;
+      $('orderCancelBtn').textContent = '닫기';
       var err = $('orderConfirmError');
       err.hidden = false;
-      err.innerHTML = maybeSent
-        ? '<b>네트워크 오류로 결과를 확인할 수 없습니다 — 주문이 실제로 전송됐을 수 있습니다.</b><br>' +
+      err.innerHTML = notSent
+        ? '<b>서버가 요청을 거부했습니다 — 주문은 전송되지 않았습니다.</b><br>(' + esc(e.message) + ')<br>' +
+          '창을 닫고 "계획 새로고침" 후 다시 시도하세요.'
+        : '<b>네트워크 오류로 결과를 확인할 수 없습니다 — ' + (approval.dryRun ? '모의 실행 기록·주문 잠금이 생겼을 수 있습니다.' : '주문이 실제로 전송됐을 수 있습니다.') + '</b><br>' +
           '(' + esc(e.message) + ')<br>' +
-          '아래 “주문 이력(감사로그)”을 꼭 확인하세요 — 방금 자동으로 다시 불러왔습니다. ' +
-          '이력을 확인하기 전에는 재시도하지 마세요(중복 주문이 됩니다).<br>' +
-          '재시도하려면 이 창을 닫고 “주문 실행”을 처음부터 다시 누르세요 — 최신 계획을 다시 확인합니다.'
-        : '<b>전송하지 못했습니다 — 주문은 나가지 않았습니다.</b><br>' +
-          '(' + esc(e.message) + ')<br>' +
-          '이 창을 닫고 토큰을 확인한 뒤 “주문 실행”을 다시 누르세요.';
-
-      toast(maybeSent
-        ? '전송 결과를 확인할 수 없습니다 — 주문 이력을 확인하세요.'
-        : '전송 실패: ' + e.message);
+          '아래 "주문 이력(감사로그)"을 꼭 확인하세요 — 방금 자동으로 다시 불러왔습니다. ' +
+          '이력과 KIS 앱 미체결 내역을 확인하기 전에는 재시도하지 마세요(중복 주문 위험).';
+      toast(notSent ? '전송 거부: ' + e.message : '전송 결과를 확인할 수 없습니다 — 주문 이력을 확인하세요.');
     } finally {
       state.executing = false;
-      // 실패 상태에서는 확인 버튼을 되살리지 않는다(승인 토큰이 이미 소비돼 무의미한 클릭이 된다).
-      if (!state.sendFailed) $('orderConfirmBtn').disabled = false;
       $('orderCancelBtn').disabled = false;
-      renderPlan();
+      loadLog();                 // 어떤 경우든 감사로그를 즉시 갱신
+      loadPlan(true);            // planId 소진 → 새 계획 강제 재조회
     }
   }
 
   /* ── 결과 ───────────────────────────────────────────────── */
 
-  /**
-   * 결과 1건의 상태 분류. 백엔드는 차단도 `rt_cd:'9'` 로 내려주므로 성공/차단/실패를 나눠 보여준다.
-   * `request` 는 **차단 케이스에서 null** 이다(계획에 없는 row) — 절대 바로 접근하지 않는다.
-   */
-  function classify(r) {
-    var res = r && r.response;
-    var code = res && res.rt_cd !== undefined && res.rt_cd !== null ? String(res.rt_cd) : '';
-    var msg = (res && (res.msg1 || res.msg_cd)) || '';
-    if (code === '0') return { kind: 'ok', label: '성공', msg: msg };
-    if (code === '9') return { kind: 'blocked', label: '차단', msg: msg || '서버에서 차단되었습니다.' };
-    return { kind: 'fail', label: '실패', msg: msg || ('응답 코드 ' + (code || '알 수 없음')) };
+  var RESULT_META = {
+    OK: { kind: 'ok', label: '접수' },
+    DRYRUN: { kind: 'dry', label: '모의' },
+    SKIP: { kind: 'blocked', label: '건너뜀' },
+    FAIL: { kind: 'fail', label: '실패' }
+  };
+
+  function mayBeAccepted(r) {
+    return r && r.status === 'FAIL' && /잠금 유지/.test(String(r.reason || ''));
   }
 
   function renderResults() {
     var card = $('orderResultCard');
     var list = $('orderResultList');
-    if (!state.results) { card.hidden = true; list.innerHTML = ''; return; }
-
+    var data = state.results;
+    if (!data) { card.hidden = true; list.innerHTML = ''; return; }
     card.hidden = false;
-    if (!state.results.length) {
-      list.innerHTML = '<div class="empty">결과가 비어 있습니다.</div>';
-      return;
+
+    var results = Array.isArray(data.results) ? data.results : [];
+    var sm = data.summary || {};
+    var h = '';
+
+    h += data.dryRun
+      ? '<div class="mode-banner is-dry"><b>모의 실행 결과 — 실제 주문은 전송되지 않았습니다</b><span>주문이력에 DRYRUN으로 기록됐고, 실행한 종목에는 그날 주문 잠금이 걸립니다.</span></div>'
+      : '<p class="order-note is-warn"><b>접수 ≠ 체결.</b> "접수"는 증권사가 주문을 받았다는 뜻일 뿐입니다. 체결 여부는 KIS 앱 체결/미체결 내역에서 확인하세요.</p>';
+
+    if (!data.ok) {
+      h += '<div class="plan-state is-error"><b>요청이 거부되었거나 실행 중 오류가 났습니다</b><span>' + esc(data.error || '') +
+        '</span><span>아래 항목별 상태가 실제 처리 결과입니다. 이 계획은 다시 쓸 수 없으니 새 계획을 조회하세요.</span></div>';
     }
 
-    var counts = { ok: 0, blocked: 0, fail: 0 };
-    var rows = state.results.map(function (r) {
-      var c = classify(r);
-      counts[c.kind]++;
-      var req = r && r.request;    // null 가드 — 차단 케이스는 null 이다.
-      var detail = req
-        ? esc(req.side) + ' ' + esc(qtyFmt(req.qty)) + '주 · ' + esc(won(req.amount)) + '원'
-        : '계획에 없는 row라 주문 정보가 없습니다.';
+    var risky = results.filter(mayBeAccepted);
+    if (risky.length) {
+      h += '<div class="plan-state is-error"><b>주문이 실제로 접수됐을 수 있습니다 (' + risky.length + '건)</b>' +
+        '<span>응답을 확인하지 못해 주문 잠금을 유지했습니다. KIS 앱 미체결 조회로 접수 여부를 확인하기 전에는 같은 종목을 다시 주문하지 마세요.</span></div>';
+    }
+
+    h += '<div class="result-counts">' +
+      '<span class="result-tag ok">접수 ' + num(sm.ok) + '</span>' +
+      '<span class="result-tag dry">모의 ' + num(sm.dry) + '</span>' +
+      '<span class="result-tag blocked">건너뜀 ' + num(sm.skip) + '</span>' +
+      '<span class="result-tag fail">실패 ' + num(sm.fail) + '</span>' +
+      '</div>';
+    if (sm.sellAmt || sm.buyAmt) {
+      h += '<p class="order-note">' + (data.dryRun ? '모의 ' : '접수 ') + '금액: 매도 ' + esc(won(sm.sellAmt)) + '원 · 매수 ' + esc(won(sm.buyAmt)) + '원</p>';
+    }
+
+    if (!results.length) h += '<div class="empty">결과 항목이 없습니다.</div>';
+    h += results.map(function (r) {
+      var m = RESULT_META[r.status] || { kind: 'fail', label: r.status || '알 수 없음' };
+      var req = state.resultsRequested ? state.resultsRequested[String(r.row)] : undefined;
+      var qtyTxt = r.qty ? qtyFmt(r.qty) + '주' : '';
+      if (req !== undefined && r.qty && Number(r.qty) !== Number(req)) qtyTxt += '(요청 ' + qtyFmt(req) + '주에서 축소)';
+      var detail = [r.side, qtyTxt].filter(Boolean).join(' ');
+      if (num(r.amountKrw)) detail += ' · 약 ' + won(r.amountKrw) + '원';
+      if (r.limitPrice) detail += ' · 지정가 ' + (r.currency === 'USD' ? '$' + r.limitPrice : won(r.limitPrice) + '원') + (r.limitBasis ? '(' + r.limitBasis + ')' : '');
       return '<div class="result-row">' +
-        '<span class="result-tag ' + c.kind + '">' + esc(c.label) + '</span>' +
+        '<span class="result-tag ' + m.kind + '">' + esc(m.label) + '</span>' +
         '<span class="result-body">' +
-          '<span class="result-name">' + esc((r && r.name) || ('row ' + ((r && r.row) || '?'))) + '</span>' +
-          '<span class="result-detail">' + detail + '</span>' +
-          (c.msg ? '<span class="result-msg">' + esc(c.msg) + '</span>' : '') +
-          (r && r.auditLogError
-            ? '<span class="result-msg is-warn">감사로그 기록 실패: ' + esc(r.auditLogError) + '</span>'
-            : '') +
+          '<span class="result-name">' + esc(r.name || ('row ' + (r.row || '?'))) +
+            (r.accountName ? ' <span class="result-sub">' + esc(r.accountName) + (r.reasonLabel ? ' · ' + esc(r.reasonLabel) : '') + '</span>' : '') + '</span>' +
+          (detail ? '<span class="result-detail">' + esc(detail) + '</span>' : '') +
+          (r.reason ? '<span class="result-msg' + (r.status === 'FAIL' ? ' is-warn' : '') + '">' + esc(r.reason) + '</span>' : '') +
+          (mayBeAccepted(r) ? '<span class="result-msg is-warn"><b>주문이 실제로 접수됐을 수 있음 — KIS 앱에서 확인하세요.</b></span>' : '') +
+          (r.odno ? '<span class="result-msg">주문번호 ' + esc(r.odno) + '</span>' : '') +
+          (r.msg1 ? (r.status === 'DRYRUN'
+            ? '<details class="result-raw"><summary>모의 주문 내용</summary><code>' + esc(r.msg1) + '</code></details>'
+            : '<span class="result-msg">증권사 응답: ' + esc(r.msg1) + (r.rt_cd !== undefined && r.rt_cd !== '' ? ' (rt_cd ' + esc(r.rt_cd) + ')' : '') + '</span>') : '') +
+          (r.auditLogError ? '<span class="result-msg is-warn">감사로그 기록 실패: ' + esc(r.auditLogError) + '</span>' : '') +
         '</span>' +
       '</div>';
     }).join('');
 
-    list.innerHTML =
-      '<div class="result-counts">' +
-        '<span class="result-tag ok">성공 ' + counts.ok + '</span>' +
-        '<span class="result-tag fail">실패 ' + counts.fail + '</span>' +
-        '<span class="result-tag blocked">차단 ' + counts.blocked + '</span>' +
-      '</div>' + rows;
+    list.innerHTML = h;
   }
 
   /* ── 감사로그 ───────────────────────────────────────────── */
 
-  /**
-   * 결과를 못 받은 전송이 있으면 감사로그 카드 위에 경고를 남긴다.
-   * 모달을 닫은 뒤에도 "확인해야 한다"는 사실이 사라지지 않도록 뷰에 붙여 둔다.
-   */
   function renderLogWarn() {
     var el = $('orderLogWarn');
     if (!state.unknownSend) { el.hidden = true; el.textContent = ''; return; }
@@ -502,7 +838,17 @@
     el.textContent =
       when(state.unknownSend.at.toISOString()) + ' 전송한 ' + state.unknownSend.rows.length +
       '건(row ' + state.unknownSend.rows.join(', ') + ')의 결과를 받지 못했습니다. ' +
-      '주문이 실제로 전송됐을 수 있으니 아래 이력에서 해당 row 를 반드시 확인하세요.';
+      '주문이 실제로 전송됐을 수 있으니 아래 이력과 KIS 앱에서 해당 종목을 반드시 확인하세요.';
+  }
+
+  /** v6 이전 행은 status 가 null → rtCd 로 추정. rtCd: '0'=접수, 'DRYRUN', '9'=건너뜀, 그 외=실패 */
+  function logStatus(e) {
+    if (e.status && RESULT_META[e.status]) return e.status;
+    var code = String(e.rtCd === null || e.rtCd === undefined ? '' : e.rtCd);
+    if (code === '0') return 'OK';
+    if (code === 'DRYRUN') return 'DRYRUN';
+    if (code === '9') return 'SKIP';
+    return 'FAIL';
   }
 
   function renderLog() {
@@ -517,16 +863,22 @@
       return;
     }
     list.innerHTML = state.log.map(function (e) {
-      var code = String(e.rtCd === null || e.rtCd === undefined ? '' : e.rtCd);
-      var kind = code === '0' ? 'ok' : (code === '9' ? 'blocked' : 'fail');
-      var label = code === '0' ? '성공' : (code === '9' ? '차단' : '실패');
-      return '<div class="result-row">' +
-        '<span class="result-tag ' + kind + '">' + esc(label) + '</span>' +
+      var st = logStatus(e);
+      var m = RESULT_META[st];
+      var dry = e.dryRun === true || st === 'DRYRUN';
+      var meta = [e.account, e.market === 'US' ? '미국' : (e.market ? '국내' : ''), e.reasonType,
+        e.planId ? '계획 ' + String(e.planId).slice(0, 8) : '', e.odno ? '주문번호 ' + e.odno : ''].filter(Boolean).join(' · ');
+      return '<div class="result-row' + (dry ? ' is-dry' : '') + '">' +
+        '<span class="result-tag ' + m.kind + '">' + esc(m.label) + '</span>' +
         '<span class="result-body">' +
-          '<span class="result-name">' + esc(e.name || ('row ' + (e.row || '?'))) + '</span>' +
-          '<span class="result-detail">' + esc(when(e.at)) + ' · ' +
-            esc(e.side || '–') + ' ' + esc(qtyFmt(e.qty)) + '주 · ' + esc(won(e.amount)) + '원</span>' +
-          (e.message ? '<span class="result-msg">' + esc(e.message) + '</span>' : '') +
+          '<span class="result-name">' + esc(e.name || ('row ' + (e.row || '?'))) +
+            (dry ? ' <span class="otag is-dry">모의(DRY_RUN)</span>' : '') +
+            (e.status === null || e.status === undefined ? ' <span class="otag">이전 형식</span>' : '') + '</span>' +
+          '<span class="result-detail">' + esc(when(e.at)) +
+            (e.side ? ' · ' + esc(e.side) + ' ' + esc(qtyFmt(e.qty)) + '주 · ' + esc(won(e.amount)) + '원' : '') + '</span>' +
+          (meta ? '<span class="result-msg">' + esc(meta) + '</span>' : '') +
+          (e.message ? '<span class="result-msg' + (st === 'FAIL' ? ' is-warn' : '') + '">' + esc(e.message) + '</span>' : '') +
+          (st === 'FAIL' && /잠금 유지/.test(String(e.message || '')) ? '<span class="result-msg is-warn"><b>실제로 접수됐을 수 있음 — KIS 앱에서 확인</b></span>' : '') +
         '</span>' +
       '</div>';
     }).join('');
@@ -535,42 +887,36 @@
   /* ── 로딩 ───────────────────────────────────────────────── */
 
   async function loadLimits() {
-    try {
-      state.limits = await API.apiGet('orderLimits');
-    } catch (e) {
-      state.limits = null;
-    }
-    renderLimitNote();
+    try { state.limits = await API.apiGet('orderLimits'); }
+    catch (e) { state.limits = null; }
     renderPlan();
   }
 
-  /** 새로 받은 계획을 state 에 반영한다(`loadPlan` 과 "주문 실행" 직전 재조회가 함께 쓴다). */
   function applyPlan(plan) {
-    state.plan = plan || [];
+    if (!plan || typeof plan !== 'object' || Array.isArray(plan)) {
+      throw new Error('계획 응답 형식이 예상과 다릅니다(객체 아님) — 백엔드 버전을 확인하세요.');
+    }
+    state.plan = plan;
     state.planError = null;
     state.planLoaded = true;
     state.planFetchedAt = new Date();
-    // 계획에서 사라진 row 의 선택 상태는 버린다(존재하지 않는 row 를 승인하지 않기 위해).
-    var live = {};
-    state.plan.forEach(function (p) { live[String(p.row)] = true; });
-    Object.keys(state.selected).forEach(function (k) {
-      if (!live[k]) delete state.selected[k];
-    });
+    state.planUsed = false;
+    resetSelection();
   }
 
   async function loadPlan(silent) {
     if (state.loading) return;
     state.loading = true;
     $('orderReloadBtn').disabled = true;
-    if (!silent) { state.planLoaded = false; renderPlan(); }
+    if (!silent) { state.planLoaded = false; state.plan = null; renderPlan(); }
     setExecNotice(null);
-
     try {
       applyPlan(await API.apiGet('rebalancePlan'));
     } catch (e) {
       state.planError = e.message;
       state.planLoaded = true;
-      state.plan = [];
+      state.plan = null;
+      state.sel = {};
     } finally {
       state.loading = false;
       $('orderReloadBtn').disabled = false;
@@ -580,7 +926,7 @@
 
   async function loadLog() {
     try {
-      state.log = (await API.apiGet('orderLog', { limit: 20 })) || [];
+      state.log = (await API.apiGet('orderLog', { limit: 30 })) || [];
       state.logError = null;
     } catch (e) {
       state.log = [];
@@ -593,7 +939,17 @@
 
   var activated = false;
 
+  var lastExecutable = null;
+  function tick() {
+    if (!state.plan || !state.plan.planId) return;
+    renderCountdown();
+    if (!$('orderConfirmOverlay').hidden) updateConfirmBtn();
+    var now = planExecutable();
+    if (now !== lastExecutable) { lastExecutable = now; renderSummary(); }
+  }
+
   function activate() {
+    if (!tickTimer) tickTimer = setInterval(tick, 1000);
     if (activated) return;
     activated = true;
     loadLimits();
@@ -601,7 +957,6 @@
     loadLog();
   }
 
-  /** 목표비중이 바뀌면 계획이 달라지므로 app.js 가 이걸 호출해 다시 받아오게 한다. */
   function invalidate() {
     if (!activated) return;
     loadPlan(true);
@@ -609,38 +964,37 @@
 
   function wire() {
     $('orderPlanList').addEventListener('change', function (e) {
-      var cb = e.target.closest ? e.target.closest('.order-check') : null;
-      if (!cb) return;
-      var key = cb.dataset.row;
-      if (cb.checked) state.selected[key] = true;
-      else delete state.selected[key];
-      setExecNotice(null);
-      renderSummary();
+      var t = e.target;
+      if (t.classList.contains('order-check')) onCheck(t.dataset.row, t.checked);
+      else if (t.classList.contains('order-qty-input')) onQty(t.dataset.row, t.value);
     });
 
-    $('orderSelectAllBtn').addEventListener('click', function () {
-      state.plan.forEach(function (p) { state.selected[String(p.row)] = true; });
+    $('orderDefaultBtn').addEventListener('click', function () {
+      resetSelection();
       setExecNotice(null);
-      renderPlan();
+      renderPlanListOnly();
+      toast('서버 기본 선택으로 되돌렸습니다.');
     });
-
     $('orderClearBtn').addEventListener('click', function () {
-      state.selected = {};
+      Object.keys(state.sel).forEach(function (k) { state.sel[k].checked = false; });
       setExecNotice(null);
-      renderPlan();
+      renderPlanListOnly();
+    });
+
+    $('orderExcluded').addEventListener('click', function (e) {
+      var b = e.target.closest ? e.target.closest('.ex-unlock') : null;
+      if (!b || !global.SettingsView) return;
+      global.SettingsView.confirmClearLock(Number(b.dataset.row), b.dataset.name, function () { loadPlan(true); });
     });
 
     $('orderReloadBtn').addEventListener('click', function () { loadPlan(false); });
     $('orderLogReloadBtn').addEventListener('click', loadLog);
 
-    // "주문 실행" 은 **계획 재조회 + 확인 모달 열기까지만** 한다. 여기서 주문이 나가지 않는다.
     $('orderExecBtn').addEventListener('click', requestConfirm);
-
-    // 실제 전송은 확인 모달의 확인 버튼에서만.
+    $('orderConfirmList').addEventListener('change', updateConfirmBtn);
     $('orderConfirmBtn').addEventListener('click', executeConfirmed);
     $('orderCancelBtn').addEventListener('click', closeConfirm);
 
-    // 오버레이 배경 클릭 / ESC 는 "취소"로 취급한다(확인으로 해석될 여지를 주지 않는다).
     $('orderConfirmOverlay').addEventListener('click', function (e) {
       if (e.target === this && !state.executing) closeConfirm();
     });
@@ -649,11 +1003,12 @@
     });
   }
 
-  // executeConfirmed 는 의도적으로 공개하지 않는다 — 외부에서 주문을 트리거할 수 없어야 한다.
+  // executeConfirmed 는 의도적으로 공개하지 않는다.
   global.OrdersView = {
     wire: wire,
     activate: activate,
     invalidate: invalidate,
-    _state: state
+    _state: state,
+    _summarize: summarize
   };
 })(window);

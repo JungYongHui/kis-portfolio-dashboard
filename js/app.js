@@ -1,8 +1,11 @@
 /**
  * 화면 조립.
  *
- * 필드명은 docs/api-contract.md 와 backend/Code.js 의 getPortfolioData()/getRebalancePlan()
- * 반환 shape을 그대로 따른다. 임의 변환/이름 바꾸기 금지.
+ * 필드명은 docs/api-contract.md 와 backend/Code.js 의 getPortfolioData() 반환 shape을 그대로 따른다.
+ * 임의 변환/이름 바꾸기 금지.
+ *
+ * v6: 카드 배지는 portfolio 의 item.rebalBadge / item.band / cat.band 만 쓴다.
+ * rebalancePlan 은 KIS 를 호출하므로 보유현황 로딩에서 부르지 않는다(주문 탭에서만).
  *
  * 비율 필드 스케일 주의: targetPct / curPct / currentPct / pnlPct / totalPnlPct 는
  * 시트 셀의 퍼센트 서식 원본값이라 "분수"(0.153 = 15.3%)로 온다. 표시할 때만 ×100 한다.
@@ -13,12 +16,11 @@
 
   var state = {
     portfolio: null,
-    planByRow: {},     // row -> rebalancePlan 항목
     itemByRow: {},     // row -> portfolio 항목(+catName) — 상세 모달이 참조
     priceByRow: null,  // row -> priceSources 항목(시세 신선도). 첫 상세 모달에서 지연 로드
     filter: 'all',
     loading: false,
-    view: 'holdings',  // 'holdings' | 'trends' | 'orders'
+    view: 'holdings',  // 'holdings' | 'trends' | 'orders' | 'settings'
     targetEdit: null,  // 목표비중 수정 중인 항목 {scope, row, name, targetPct}
     targetSaving: false,
     detailRow: null,   // 상세 모달에 떠 있는 종목 row
@@ -124,6 +126,7 @@
     $('viewHoldings').hidden = view !== 'holdings';
     $('viewTrends').hidden = view !== 'trends';
     $('viewOrders').hidden = view !== 'orders';
+    $('viewSettings').hidden = view !== 'settings';
     // 카테고리 칩 필터는 보유 현황 화면 전용이다.
     $('chipBar').hidden = view !== 'holdings';
 
@@ -135,6 +138,7 @@
     if (view === 'trends' && window.TrendsView) window.TrendsView.activate();
     // 주문 뷰도 마찬가지 — 열릴 때 계획/상한/이력을 처음 받아온다(읽기 전용 호출뿐).
     if (view === 'orders' && window.OrdersView) window.OrdersView.activate();
+    if (view === 'settings' && window.SettingsView) window.SettingsView.activate();
   }
 
   function wireTabs() {
@@ -177,7 +181,7 @@
     var url = $('gasUrlInput').value.trim();
     if (!url) { setSheetError('백엔드(웹앱) URL을 입력해주세요.'); $('gasUrlInput').focus(); return false; }
     if (!API.isValidUrl(url)) {
-      setSheetError('URL 형식이 올바르지 않습니다. https://script.google.com/…/exec 전체 주소를 붙여넣어 주세요.');
+      setSheetError('GAS 웹앱 주소만 쓸 수 있습니다: https://script.google.com/macros/s/…/exec 전체를 붙여넣어 주세요(토큰이 다른 서버로 가지 않도록 다른 주소는 막습니다).');
       $('gasUrlInput').focus();
       return false;
     }
@@ -497,20 +501,29 @@
       '</div>';
   }
 
-  /** 리밸런싱 설명. 배지는 카드와 같은 소스(rebalancePlan 우선)를 쓴다. */
+  /** 리밸런싱 설명. 카드 배지와 같은 소스(portfolio 의 band/rebalBadge)만 쓴다. */
   function rebalNoteHtml(item) {
+    if (item.isCash || item.cashLike) return '<p class="detail-rebal-note">현금 버킷 항목입니다 — 카테고리 밴드 계산에서 제외됩니다.</p>';
     if (!item.hasCode) return '<p class="detail-rebal-note">종목코드가 없어 자동 리밸런싱 대상이 아닙니다.</p>';
-    var plan = state.planByRow[item.row];
-    if (plan) {
-      return '<p class="detail-rebal-note">' +
-        '목표 비중을 맞추려면 <b>' + esc(plan.side) + ' ' + esc(qtyFmt(plan.qty)) + '주</b>' +
-        ' (약 ' + esc(won(plan.amount)) + '원, 단가 ' + esc(won(plan.price)) + '원)가 필요합니다.' +
-        '</p>';
+    var b = item.band;
+    var parts = [];
+    if (b) {
+      parts.push('현재 ' + pct(b.cur, 2) + ' · 목표 대비 ' + pp(b.dev) + ' (허용 ±' + pct(b.thr) + 'p) — ' + (BAND_LABEL[b.status] || '–'));
     }
-    var rq = num(item.rebalQty);
-    if (!rq) return '<p class="detail-rebal-note">목표 비중과의 차이가 1주 미만이라 조정이 필요하지 않습니다.</p>';
-    return '<p class="detail-rebal-note">목표 대비 차액 약 ' + esc(won(Math.abs(num(item.rebalAmount)))) + '원' +
-      ' (' + (rq > 0 ? '매수' : '매도') + ' ' + esc(qtyFmt(Math.abs(rq))) + '주 상당)입니다.</p>';
+    var rb = item.rebalBadge;
+    if (rb) {
+      parts.push(rb.qty === null || rb.qty === undefined
+        ? rb.label + ' — 수량은 리밸런싱 탭에서 실잔고·예수금 기준으로 정해집니다.'
+        : rb.label + '(시트 기준 추정).');
+    } else if (item.excludedReason) {
+      parts.push('후보였지만 제외: ' + item.excludedReason);
+    } else if (b) {
+      parts.push('지금은 조치가 필요하지 않습니다.');
+    }
+    if (item.locked) parts.push('주문 잠금 중 — 체결/실잔고 반영 전이라 계획에서 빠집니다.');
+    if (item.failed) parts.push('직전 시세갱신 실패 — 매매 대상에서 빠집니다.');
+    parts.push('실제 주문 판단은 리밸런싱 탭(증권사 실잔고 기준)에서만 합니다.');
+    return parts.map(function (t) { return '<p class="detail-rebal-note">' + esc(t) + '</p>'; }).join('');
   }
 
   function openItemSheet(row) {
@@ -729,25 +742,54 @@
     });
   }
 
+  var BAND_LABEL = { ok: '밴드 내', warn: '밴드 주의', breach: '밴드 이탈' };
+
+  /** 분수 편차 → '+1.2%p' */
+  function pp(v, d) {
+    if (v === null || v === undefined || !isFinite(Number(v))) return '–';
+    var n = Number(v) * 100;
+    return (n > 0 ? '+' : '') + n.toFixed(d === undefined ? 1 : d) + '%p';
+  }
+
+  function bandChip(status) {
+    var s = BAND_LABEL[status] ? status : 'none';
+    return '<span class="band-chip is-' + s + '">' + esc(BAND_LABEL[status] || '밴드 –') + '</span>';
+  }
+
   /**
-   * 리밸런싱 배지. rebalancePlan 응답을 우선 쓰고(실제 주문 대상과 동일한 소스),
-   * 없으면 portfolio 항목의 rebalQty 로 대체한다. 이번 단계는 표시 전용 — 주문 버튼 없음.
+   * 리밸런싱 배지(v6). portfolio 의 item.rebalBadge 만 쓴다(KIS 미호출 추정치).
+   *  - CASHFLOW / REINVEST: qty:null → **수량 없이** "현금투입 후보" / "매도대금 재투자 후보"
+   *  - BAND / FULL_EXIT: label 에 수량 포함
+   * rebalBadge 가 없으면 band.status 로 "밴드 내/주의" 를 보여준다.
    */
   function badgeHtml(item) {
+    if (item.isCash || item.cashLike) return '<span class="badge none">현금 버킷</span>';
     if (!item.hasCode) return '<span class="badge none">종목코드 미등록</span>';
-
-    var plan = state.planByRow[item.row];
-    if (plan) {
-      var isBuy = plan.side === '매수';
-      return '<span class="badge ' + (isBuy ? 'buy' : 'sell') + '">' +
-        esc(plan.side) + ' ' + esc(qtyFmt(plan.qty)) + '주 · 약 ' + esc(won(plan.amount)) + '원' +
-        '</span>';
+    var out = '';
+    var rb = item.rebalBadge;
+    if (rb) {
+      var cls = rb.kind === 'CASHFLOW' || rb.kind === 'REINVEST' ? 'cf' : (rb.side === '매수' ? 'buy' : 'sell');
+      var label = rb.label || ((rb.kind === 'CASHFLOW') ? '현금투입 후보' : '');
+      // 계약: CASHFLOW/REINVEST 는 수량 표시 금지 — label 만 쓴다(label 에 수량이 섞여 와도 qty 를 덧붙이지 않음).
+      out += '<span class="badge ' + cls + '">' + esc(label) + '</span>';
+    } else if (item.band) {
+      out += '<span class="badge none">' + esc(item.band.status === 'breach' ? '밴드 이탈 · 조치 없음' : '리밸런싱 불필요') + '</span>';
+    } else {
+      out += '<span class="badge none">밴드 정보 없음</span>';
     }
+    if (item.locked) out += '<span class="badge lock">주문 잠금</span>';
+    if (item.failed) out += '<span class="badge sell">시세 실패</span>';
+    return out;
+  }
 
-    var rq = num(item.rebalQty);
-    if (rq > 0) return '<span class="badge buy">매수 ' + esc(qtyFmt(rq)) + '주 필요</span>';
-    if (rq < 0) return '<span class="badge sell">매도 ' + esc(qtyFmt(Math.abs(rq))) + '주 필요</span>';
-    return '<span class="badge none">리밸런싱 불필요</span>';
+  /** 카드 하단의 밴드 상태 한 줄. */
+  function bandLineHtml(item) {
+    var b = item.band;
+    if (!b || item.isCash) return '';
+    return '<div class="band-line">' + bandChip(b.status) +
+      '<span>목표 대비 ' + esc(pp(b.dev)) + ' · 허용 ±' + esc(pct(b.thr)) + 'p</span>' +
+      (item.excludedReason && !item.rebalBadge ? '<span class="band-ex">제외: ' + esc(item.excludedReason) + '</span>' : '') +
+      '</div>';
   }
 
   /** 비중 바. 카드와 상세 모달이 같은 마크업을 쓴다(값이 달라 보이면 안 되기 때문). */
@@ -795,8 +837,9 @@
           '<span>투자원금 <b>' + esc(won(item.invested)) + '원</b></span>' +
         '</div>' +
         '<div class="bar-wrap">' + barInnerHtml(targetPct, curPct) + '</div>' +
+        bandLineHtml(item) +
         '<div class="card-foot">' +
-          badgeHtml(item) +
+          '<span class="badges">' + badgeHtml(item) + '</span>' +
           '<button type="button" class="link-btn target-edit-btn"' +
             ' data-scope="item"' +
             ' data-row="' + esc(item.row) + '"' +
@@ -804,6 +847,31 @@
             ' data-target="' + esc(num(item.targetPct)) + '">목표비중 수정</button>' +
         '</div>' +
       '</article>';
+  }
+
+  /** 카테고리 밴드(현금 제외) 상태 — cat.band 가 null 이면(엔진 실패) 표시하지 않는다. */
+  function catBandHtml(cat) {
+    var b = cat.band;
+    if (!b) return '';
+    return '<div class="cat-band">' + bandChip(b.status) +
+      '<span>' + esc(b.label || cat.name) + ' 목표 ' + esc(pct(b.tgt)) + ' · 현재 ' + esc(pct(b.cur)) +
+      ' · 허용 ' + esc(pct(num(b.tgt) - num(b.thr))) + '~' + esc(pct(num(b.tgt) + num(b.thr))) + '</span></div>';
+  }
+
+  /** portfolio.rebalance 안내(배지가 시트 기준 추정이라는 점, 엔진 오류, 모의 모드). */
+  function renderRebalNote(r) {
+    var el = $('rebalNote');
+    if (!r) { el.hidden = true; return; }
+    var parts = [];
+    if (r.note) parts.push(esc(r.note));
+    if (r.engineOk === false) {
+      parts.push('<b>배지 계산 실패</b>: ' + esc((r.engineErrors || []).join(' / ') || '원인 미상'));
+    }
+    if (r.cooldown && r.cooldown.active) parts.push('매도 쿨다운 D-' + esc(r.cooldown.daysLeft));
+    if (r.dryRun === true) parts.push('주문은 현재 <b>모의 모드</b>(실제 주문 안 나감)');
+    el.hidden = !parts.length;
+    el.innerHTML = parts.join(' · ');
+    el.classList.toggle('is-warn', r.engineOk === false);
   }
 
   function renderList() {
@@ -839,6 +907,7 @@
           '<span class="cat-pct">목표 <b>' + esc(pct(cat.targetPct)) + '</b>' +
             '<span class="cat-ro" title="소속 종목 목표비중의 합계입니다. 수정하면 종목들이 비례 재분배됩니다.">합계</span> · ' +
             '현재 <b>' + esc(pct(cat.currentPct)) + '</b></span>' +
+          catBandHtml(cat) +
           '<div class="cat-pnl ' + (catPnlUp ? 'up' : 'down') + '">수익률 ' +
             esc(signedPct(catPnlPct, 2)) + ' (' + esc(signedWon(catPnlAmt)) + '원)</div>' +
           (anchorRow === null ? '' :
@@ -890,6 +959,7 @@
       setStatus('');
       renderHero(portfolio);
       renderChips(portfolio.categories || []);
+      renderRebalNote(portfolio.rebalance);
       renderList();
       // 추이 뷰는 같은 portfolio 응답을 재사용한다(배분 도넛 + 투영 기준값).
       if (window.TrendsView) window.TrendsView.setPortfolio(portfolio);
@@ -912,16 +982,7 @@
       $('reloadBtn').disabled = false;
     }
 
-    // 리밸런싱 계획은 부가 정보 — 실패해도 포트폴리오 화면은 유지한다.
-    try {
-      var plan = await API.apiGet('rebalancePlan');
-      var map = {};
-      (plan || []).forEach(function (p) { map[p.row] = p; });
-      state.planByRow = map;
-      renderList();
-    } catch (e) {
-      toast('리밸런싱 계획을 불러오지 못했습니다: ' + e.message);
-    }
+    // v6: 카드 배지는 portfolio 의 rebalBadge/band 로 그린다 — rebalancePlan(KIS 호출)은 부르지 않는다.
   }
 
   /* ── 시작 ───────────────────────────────────────── */
@@ -938,6 +999,7 @@
   wireEscape();
   if (window.TrendsView) window.TrendsView.wire();
   if (window.OrdersView) window.OrdersView.wire();
+  if (window.SettingsView) window.SettingsView.wire();
   $('reloadBtn').addEventListener('click', load);
   setView('holdings');
 

@@ -19,8 +19,16 @@
     return s.replace(/^[<"'\s]+|[>"'\s]+$/g, '');
   }
 
+  /**
+   * GAS 웹앱 /exec 주소만 허용한다(토큰 유출 방지 — 모든 요청에 API 토큰이 실리므로,
+   * 임의 주소가 저장되면 토큰이 그 서버로 전송된다).
+   *   https://script.google.com/macros/s/<배포ID>/exec
+   *   https://script.google.com/a/macros/<도메인>/s/<배포ID>/exec  (Google Workspace 계정)
+   */
+  var GAS_URL_RE = /^https:\/\/script\.google\.com\/(?:a\/macros\/[A-Za-z0-9.-]+|macros)\/s\/[A-Za-z0-9_-]+\/exec$/;
+
   function isValidUrl(raw) {
-    return /^https?:\/\/\S+$/i.test(normalizeUrl(raw));
+    return GAS_URL_RE.test(normalizeUrl(raw));
   }
 
   /**
@@ -34,14 +42,16 @@
     } catch (e) {
       stored = '';
     }
-    if (stored) return stored;
+    // 형식이 맞지 않는 저장값·설정값은 쓰지 않는다(fail-closed: 요청 자체를 보내지 않고 설정 시트를 띄운다).
+    if (stored && isValidUrl(stored)) return stored;
     var cfg = global.DASHBOARD_CONFIG || {};
-    return normalizeUrl(cfg.gasWebAppUrl);
+    var fromCfg = normalizeUrl(cfg.gasWebAppUrl);
+    return isValidUrl(fromCfg) ? fromCfg : '';
   }
 
   function setGasUrl(url) {
     var value = normalizeUrl(url);
-    if (!value) return false;
+    if (!value || !isValidUrl(value)) return false;
     try {
       global.localStorage.setItem(URL_KEY, value);
       return true;
@@ -107,7 +117,12 @@
 
   function unwrap(json) {
     if (!json || typeof json !== 'object') throw ApiError('응답 형식이 올바르지 않습니다.', 'bad_response');
-    if (!json.ok) throw ApiError(json.error || 'unknown_error', json.error);
+    if (!json.ok) {
+      // 서버가 JSON 으로 명확히 거부한 경우(라우터 검증 실패 등). 네트워크 오류·비JSON 응답과 구분하기 위한 표시.
+      var err = ApiError(json.error || 'unknown_error', json.error);
+      err.serverRejected = true;
+      throw err;
+    }
     return json.data;
   }
 
