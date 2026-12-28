@@ -144,7 +144,19 @@
     var token = getToken();
     if (!token) throw ApiError('API 토큰이 없습니다.', 'no_token');
     var qs = new URLSearchParams(Object.assign({ action: action }, params || {}, { token: token }));
-    var res = await fetch(gasUrl() + '?' + qs.toString(), { method: 'GET' });
+    // 조회(GET)는 응답이 끝없이 늦으면 '불러오는 중'에 갇히지 않도록 90초에 끊는다.
+    // (주문 POST에는 걸지 않는다 — 끊으면 '주문이 나갔는지 모름' 상태가 되기 때문)
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 90000) : null;
+    var res;
+    try {
+      res = await fetch(gasUrl() + '?' + qs.toString(), ctrl ? { method: 'GET', signal: ctrl.signal } : { method: 'GET' });
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw ApiError('서버 응답이 90초 넘게 없습니다. 잠시 후 다시 시도하세요.', 'timeout');
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     return unwrap(await parseJson(res));
   }
 
