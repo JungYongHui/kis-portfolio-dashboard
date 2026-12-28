@@ -868,6 +868,7 @@
       parts.push('<b>배지 계산 실패</b>: ' + esc((r.engineErrors || []).join(' / ') || '원인 미상'));
     }
     var corrupt = (r.engineWarnings || []).filter(function (w) { return /주문 잠금 데이터 파손/.test(String(w)); });
+    if (!corrupt.length && (r.corruptLockKeys || []).length) corrupt = ['주문 잠금 데이터 파손(' + r.corruptLockKeys.join(', ') + ') — 모든 종목이 잠금으로 취급됩니다. 리밸런싱/설정 탭에서 해제하세요.'];
     if (corrupt.length) parts.push('<b>' + esc(corrupt[0]) + '</b>');
     if (r.cooldown && r.cooldown.active) parts.push('매도 쿨다운 D-' + esc(r.cooldown.daysLeft));
     if (r.dryRun === true) parts.push('주문은 현재 <b>모의 모드</b>(실제 주문 안 나감)');
@@ -962,6 +963,8 @@
       renderHero(portfolio);
       renderChips(portfolio.categories || []);
       renderRebalNote(portfolio.rebalance);
+      // 실행 epoch(@30): 다른 탭·기기에서 실행이 있었으면 들고 있던 계획을 낡은 것으로 처리한다.
+      if (window.OrdersView && portfolio.rebalance) window.OrdersView.noteExecEpoch(portfolio.rebalance.execEpoch);
       renderList();
       // 추이 뷰는 같은 portfolio 응답을 재사용한다(배분 도넛 + 투영 기준값).
       if (window.TrendsView) window.TrendsView.setPortfolio(portfolio);
@@ -1003,6 +1006,17 @@
   if (window.OrdersView) window.OrdersView.wire();
   if (window.SettingsView) window.SettingsView.wire();
   $('reloadBtn').addEventListener('click', load);
+
+  // 화면 복귀 시(@30 실행 epoch): 실행 가능한 계획을 들고 있으면 portfolio 를 다시 받아 execEpoch 와 비교한다.
+  // (rebalancePlan 은 KIS 를 호출하므로 여기서 부르지 않는다. 낡았으면 OrdersView 가 주문 탭에서 재조회한다.)
+  var lastVisibleCheck = 0;
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState !== 'visible') return;
+    if (!window.OrdersView || !window.OrdersView.hasLivePlan()) return;
+    if (Date.now() - lastVisibleCheck < 15000) return;
+    lastVisibleCheck = Date.now();
+    load();
+  });
   setView('holdings');
 
   if (API.hasConfig()) load();

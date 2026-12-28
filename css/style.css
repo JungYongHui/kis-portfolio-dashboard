@@ -1042,6 +1042,7 @@ body {
   display: flex; gap: 8px; align-items: flex-start;
   font-size: 12px; line-height: 1.5; padding: 8px 6px; color: var(--up);
 }
+.confirm-exit[hidden] { display: none; }
 .confirm-exit input { margin-top: 2px; width: 18px; height: 18px; flex: 0 0 auto; }
 .btn.btn-primary.btn-block { display: block; }
 

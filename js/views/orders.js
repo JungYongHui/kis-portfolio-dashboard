@@ -118,6 +118,11 @@
     if (state.limits && typeof state.limits.dryRun === 'boolean') return state.limits.dryRun;
     return null;   // 모름
   }
+  function poolName(k) {
+    var m = /^(\d+)-(KR|US)$/.exec(String(k || ''));
+    if (!m) return String(k || '');
+    return (m[1] === '1' ? '위탁' : (m[1] === '2' ? 'ISA' : '계좌' + m[1])) + (m[2] === 'US' ? ' USD' : ' 국내');
+  }
   function maxQtyOf(p) { var m = num(p.maxQty); return m > 0 ? m : num(p.qty); }
   function poolOf(p) { return p.pool || (String(p.account) + '-' + (p.market === 'US' ? 'US' : 'KR')); }
 
@@ -140,7 +145,26 @@
   function remainingMs() { var e = expiryMs(); return e === null ? null : e - Date.now(); }
   function planExecutable() {
     var r = remainingMs();
-    return !!(state.plan && state.plan.planId && !state.planUsed && r !== null && r > EXPIRY_MARGIN_MS);
+    return !!(state.plan && state.plan.planId && !state.planUsed && !state.planStale && r !== null && r > EXPIRY_MARGIN_MS);
+  }
+
+  /**
+   * 실행 epoch(@30): 들고 있는 계획의 createdAt <= execEpoch 이면 서버가 그 계획을 거부한다(다른 탭·기기 실행).
+   * epoch 은 portfolio.rebalance.execEpoch(화면 복귀 시) 또는 계획/설정 응답의 execEpoch 로 들어온다.
+   */
+  function isStaleBy(epochIso) {
+    var p = state.plan;
+    if (!p || !p.planId || !epochIso) return false;
+    var c = Date.parse(p.createdAt), e = Date.parse(epochIso);
+    return isFinite(c) && isFinite(e) && c <= e;
+  }
+  function noteExecEpoch(epochIso) {
+    if (!isStaleBy(epochIso) || state.planStale || state.executing) return;
+    state.planStale = true;
+    state.pendingNotice = '다른 탭·기기에서 리밸런싱 실행이 있어 이전 계획은 무효가 됐습니다 — 새 계획을 다시 조회했습니다. 내용을 다시 확인하세요.';
+    setExecNotice(state.pendingNotice);
+    renderPlan();
+    if (!$('viewOrders').hidden) { if (state.loading) state.reloadAfter = true; else loadPlan(true); }
   }
 
   /** 체크된(+비활성 아님, 수량>0) 항목을 사용자가 고른 수량으로 복사해 돌려준다. */
@@ -153,6 +177,36 @@
       c.qty = Math.min(state.sel[String(p.row)].qty, maxQtyOf(p));
       return c;
     });
+  }
+
+  /**
+   * 매도대금 매수(needsSellFunding) 예상 집행 한도(@30 R-1, 서버 강제와 같은 방식의 추정):
+   *   풀별 한도 = 선택한 같은 pool 매도대금(예상비용 차감) + 각 매도대금 매수의 selfFundedKrw
+   * 선택한 매도대금 매수 합계가 한도를 넘으면 서버가 수량을 줄이거나 SKIP 한다.
+   * 계획 시 배정액(sellFundedKrw)과 비교해 "매도를 줄이면 매수도 줄어든다"를 보여준다.
+   */
+  function fundingEstimate(list) {
+    var pools = {};
+    function P(k) { return pools[k] || (pools[k] = { sellNet: 0, self: 0, want: 0, planSell: 0, n: 0 }); }
+    list.forEach(function (c) {
+      var k = poolOf(c), ratio = c.maxQty ? c.qty / c.maxQty : 1;
+      if (c.side === SELL) P(k).sellNet += c.qty * num(c.price) - num(c.estCost) * ratio;
+      else if (c.needsSellFunding) {
+        var x = P(k);
+        x.self += num(c.selfFundedKrw);
+        x.planSell += num(c.sellFundedKrw) * ratio;
+        x.want += c.qty * num(c.price) + num(c.estCost) * ratio;
+        x.n++;
+      }
+    });
+    var out = [];
+    Object.keys(pools).forEach(function (k) {
+      var x = pools[k];
+      if (!x.n) return;
+      var cap = Math.max(0, x.sellNet) + x.self;
+      out.push({ pool: k, want: x.want, cap: cap, expected: Math.min(x.want, cap), short: x.want > cap + 1, noSell: x.sellNet <= 0 });
+    });
+    return out;
   }
 
   /** 서버 summarizePlan_ (Rebalance.js) 와 같은 계산 — 체크/수량 변경 시 즉시 재계산. */
@@ -174,6 +228,7 @@
       if (catVal[c.cat] !== undefined) catVal[c.cat] += sign * amt;
       cashVal -= sign * amt;
     });
+    s.funding = fundingEstimate(list);
     s.turnover = ctx.T > 0 ? s.turnoverAmt / ctx.T : 0;
     s.overCap = s.turnover > ctx.maxTurnover + 1e-12;
     s.catsAfter = ctx.cats.map(function (c) {
@@ -221,6 +276,7 @@
     var p = state.plan;
     if (!p || !p.planId) return '';
     if (state.planUsed) return '이 계획은 이미 실행에 사용됐습니다 — 계획을 다시 조회하세요.';
+    if (state.planStale) return '다른 탭·기기에서 실행이 있어 이 계획은 무효입니다 — 계획을 다시 조회하세요.';
     var r = remainingMs();
     if (r === null) return '계획 유효시간을 알 수 없어 실행할 수 없습니다 — 다시 조회하세요.';
     if (r <= 0) return '계획이 만료됐습니다 — "계획 새로고침"으로 다시 조회하세요.';
@@ -274,10 +330,22 @@
       '<tbody>' + rows + '</tbody></table></div>' + cashNote;
   }
 
-  /** warnings 에서 "주문 잠금 데이터 파손(ORDER_LOCK_16, …)" 을 찾아 행 번호를 뽑는다. */
-  function corruptLockRows(warnings) {
-    var out = { found: false, rows: [] };
-    (warnings || []).forEach(function (w) {
+  /**
+   * 파손 잠금 키(@30 corruptLockKeys). 키가 ORDER_LOCK_<행> 이면 clearOrderLock 으로, 아니면 Script Properties 에서 직접 삭제.
+   * corruptLockKeys 가 없는 옛 응답이면 warnings 문구에서 찾는다(폴백).
+   */
+  function corruptLockRows(plan) {
+    var out = { found: false, rows: [], otherKeys: [] };
+    var keys = plan && Array.isArray(plan.corruptLockKeys) ? plan.corruptLockKeys : null;
+    if (keys) {
+      keys.forEach(function (k) {
+        out.found = true;
+        var m = /^ORDER_LOCK_(\d+)$/.exec(String(k));
+        if (m) { if (out.rows.indexOf(m[1]) < 0) out.rows.push(m[1]); } else out.otherKeys.push(String(k));
+      });
+      return out;
+    }
+    ((plan && plan.warnings) || []).forEach(function (w) {
       var m = /주문 잠금 데이터 파손\(([^)]*)\)/.exec(String(w));
       if (!m) return;
       out.found = true;
@@ -305,7 +373,7 @@
         (p.errors && p.errors.length ? '<ul>' + p.errors.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul>' : '') +
         '</div>';
     } else if (!items().length) {
-      if (corruptLockRows(p.warnings).found) {
+      if (corruptLockRows(p).found) {
         /* 아래 파손 경고가 설명한다 */
       } else if (anyBreach(p)) {
         h += '<div class="plan-state is-warn"><b>실행할 주문 없음</b>' +
@@ -346,15 +414,19 @@
     });
 
     // 잠금 데이터 파손(리뷰 N-1): 서버가 모든 종목을 잠금 취급 → 항목 0건. 파손된 행을 해제해야 정상화된다.
-    var corrupt = corruptLockRows(p.warnings);
+    var corrupt = corruptLockRows(p);
     if (corrupt.found) {
       h += '<div class="plan-state is-error"><b>주문 잠금 데이터 파손 — 지금은 모든 종목이 잠금 상태로 취급됩니다</b>' +
         '<span>KIS 앱에서 미체결 주문을 확인한 뒤 파손된 잠금을 해제하세요. 해제 전까지 계획 항목은 0건입니다.</span>' +
         (corrupt.rows.length
           ? '<span class="lock-fix">' + corrupt.rows.map(function (r) {
-              return '<button type="button" class="btn btn-secondary ex-unlock" data-row="' + esc(r) + '" data-name="row ' + esc(r) + '(파손된 잠금)">row ' + esc(r) + ' 잠금 해제…</button>';
+              return '<button type="button" class="btn btn-secondary ex-unlock" data-kind="CORRUPT" data-row="' + esc(r) + '" data-name="row ' + esc(r) + '(파손된 잠금)">row ' + esc(r) + ' 파손 잠금 해제…</button>';
             }).join('') + '</span>'
-          : '<span>파손된 행을 경고 문구에서 찾지 못했습니다 — 설정 탭의 잠금 목록에서 해제하세요.</span>') +
+          : '') +
+        (corrupt.otherKeys.length
+          ? '<span>행 번호가 없는 파손 키(' + corrupt.otherKeys.map(esc).join(', ') + ')는 앱에서 지울 수 없습니다 — GAS 스크립트 속성에서 직접 삭제하세요.</span>'
+          : '') +
+        (!corrupt.rows.length && !corrupt.otherKeys.length ? '<span>파손된 키를 확인하지 못했습니다 — 설정 탭을 확인하세요.</span>' : '') +
         '</div>';
     }
 
@@ -419,6 +491,10 @@
     if (p.needsSellFunding && !sellCheckedInPool(poolOf(p)) && !dis) {
       lines.push('<span class="order-row-warn">같은 계좌 매도가 선택되지 않았습니다 — 매도대금이 필요한 매수라 서버가 건너뜁니다(SKIP).</span>');
     }
+    if (p.needsSellFunding && !dis && s.checked) {
+      var fe = (fundingEstimate(selectedItems()) || []).filter(function (f) { return f.pool === poolOf(p); })[0];
+      if (fe && fe.short && !fe.noSell) lines.push('<span class="order-row-warn">선택한 매도대금(약 ' + esc(won(fe.cap)) + '원)이 이 풀의 매도대금 매수(' + esc(won(fe.want)) + '원)보다 적어 서버가 수량을 줄이거나 건너뜁니다.</span>');
+    }
     if (over) lines.push('<span class="order-row-warn">종목당 상한 초과 — 서버가 줄이거나 차단합니다.</span>');
     if (p.sheetMismatch) lines.push('<span class="order-row-note">시트 O열(' + esc(signedWon(p.sheetQty)) + '주)과 방향이 다릅니다 — 계획은 실잔고 기준입니다.</span>');
     (p.notes || []).forEach(function (n) { lines.push('<span class="order-row-note">' + esc(n) + '</span>'); });
@@ -469,7 +545,10 @@
       ex.map(function (e) {
         return '<div class="ex-row"><span>' + esc(e.name) + ' · ' + esc(e.side || '') + (e.qty ? ' ' + esc(qtyFmt(e.qty)) + '주' : '') +
           ' — ' + esc(e.reason) + '</span>' +
-          (e.locked ? '<button type="button" class="link-btn ex-unlock" data-row="' + esc(e.row) + '" data-name="' + esc(e.name) + '">잠금 해제…</button>' : '') +
+          (e.locked && e.lockKind !== 'CORRUPT'
+            ? '<button type="button" class="link-btn ex-unlock" data-kind="' + esc(e.lockKind || '') + '" data-row="' + esc(e.row) + '" data-name="' + esc(e.name) + '">' +
+              (e.lockKind === 'DRY' ? '모의 잠금 해제…' : '잠금 해제…') + '</button>'
+            : (e.lockKind === 'CORRUPT' ? '<span class="otag is-exit">파손 잠금(위 안내)</span>' : '')) +
           '</div>';
       }).join('') + '</details>';
   }
@@ -520,6 +599,12 @@
       '<div class="order-summary-row"><span>매도 합계</span><b>' + esc(won(s.sell)) + '원</b></div>' +
       '<div class="order-summary-row"><span>매수 합계</span><b>' + esc(won(s.buy)) + '원</b></div>';
     if (s.cashflowBuy) h += '<div class="order-summary-row"><span>└ 현금투입 매수(회전율 제외)</span><b>' + esc(won(s.cashflowBuy)) + '원</b></div>';
+    (s.funding || []).forEach(function (f) {
+      h += '<div class="order-summary-row' + (f.short ? ' is-warn' : '') + '"><span>└ 매도대금 매수 예상 집행(' + esc(poolName(f.pool)) + ')</span><b>' +
+        (f.noSell ? '0원 — 같은 풀 매도 미선택, 서버가 건너뜀'
+          : esc(won(f.expected)) + '원' + (f.short ? ' / 선택 ' + esc(won(f.want)) + '원 — 매도를 줄여 한도 부족, 서버가 수량을 줄이거나 건너뜀' : '')) +
+        '</b></div>';
+    });
     Object.keys(s.net).forEach(function (k) {
       h += '<div class="order-summary-row"><span>순현금 변화 · ' + esc(k) + '</span><b>' + esc(signedWon(s.net[k])) + '원</b></div>';
     });
@@ -758,7 +843,7 @@
       renderLogWarn();
       renderResults();
       toast(data && data.ok ? (data.dryRun ? '모의 실행이 끝났습니다. 결과를 확인하세요.' : '주문 요청이 처리됐습니다. 결과를 확인하세요.')
-        : (/^실행 중 오류/.test(String(data && data.error || '')) ? '실행 중 오류 — 일부 주문이 접수됐을 수 있습니다. 결과를 확인하세요.'
+        : (execStage(data) === 'EXECUTE' ? '실행 중 오류 — 일부 주문이 접수됐을 수 있습니다. 결과를 확인하세요.'
           : '요청 전체가 거부됐습니다(주문 0건). 계획을 다시 조회합니다.'));
       $('orderResultCard').scrollIntoView && $('orderResultCard').scrollIntoView({ block: 'start', behavior: 'smooth' });
     } catch (e) {
@@ -809,6 +894,12 @@
   function clearlyRejected(r) {
     return r && r.status === 'FAIL' && !mayBeAccepted(r) && /^주문 거부/.test(String(r.reason || ''));
   }
+  /** data.ok:false 판정(@30): stage 우선. stage 가 없는 옛 응답만 error 접두어로 폴백. */
+  function execStage(data) {
+    if (data && (data.stage === 'VALIDATE' || data.stage === 'EXECUTE')) return data.stage;
+    if (data && data.stage) return 'EXECUTE';    // 모르는 값은 보수적으로(일부 접수 가능)
+    return /^실행 중 오류/.test(String((data && data.error) || '')) ? 'EXECUTE' : 'VALIDATE';
+  }
   var STALE_PLAN_RE = /다른 실행이 있었|이미 실행된 계획|만료|존재하지 않|모드\(DRY_RUN/;
 
   function renderResults() {
@@ -828,7 +919,7 @@
 
     // 응답 규칙(리뷰 N-7): data.ok:false = 요청 전체 거부(주문 0건). 단 '실행 중 오류: …' 는 일부가 이미 접수됐을 수 있다.
     if (!data.ok) {
-      var midway = /^실행 중 오류/.test(String(data.error || ''));
+      var midway = execStage(data) === 'EXECUTE';
       if (midway) {
         h += '<div class="plan-state is-error"><b>실행 중 오류 — 일부 주문이 이미 접수됐을 수 있습니다</b><span>' + esc(data.error || '') +
           '</span><span>아래 항목별 상태와 주문 이력, KIS 앱 미체결 내역을 확인하기 전에는 재시도하지 마세요.</span></div>';
@@ -959,6 +1050,7 @@
     state.planLoaded = true;
     state.planFetchedAt = new Date();
     state.planUsed = false;
+    state.planStale = isStaleBy(plan.execEpoch);   // 정상이라면 false(생성 직후). 방어적 확인.
     resetSelection();
   }
 
@@ -979,6 +1071,7 @@
       state.loading = false;
       $('orderReloadBtn').disabled = false;
       renderPlan();
+      if (state.pendingNotice && !state.reloadAfter) { setExecNotice(state.pendingNotice); state.pendingNotice = null; }
       if (state.reloadAfter) { state.reloadAfter = false; loadPlan(true); }
     }
   }
@@ -1009,7 +1102,7 @@
 
   function activate() {
     if (!tickTimer) tickTimer = setInterval(tick, 1000);
-    if (activated) return;
+    if (activated) { if (state.planStale && !state.loading) loadPlan(true); return; }
     activated = true;
     loadLimits();
     loadPlan(false);
@@ -1043,7 +1136,7 @@
     $('viewOrders').addEventListener('click', function (e) {
       var b = e.target.closest ? e.target.closest('.ex-unlock') : null;
       if (!b || !global.SettingsView) return;
-      global.SettingsView.confirmClearLock(Number(b.dataset.row), b.dataset.name, function () { loadPlan(true); });
+      global.SettingsView.confirmClearLock(Number(b.dataset.row), b.dataset.name, function () { loadPlan(true); }, b.dataset.kind || null);
     });
 
     $('orderReloadBtn').addEventListener('click', function () { loadPlan(false); });
@@ -1067,6 +1160,8 @@
     wire: wire,
     activate: activate,
     invalidate: invalidate,
+    noteExecEpoch: noteExecEpoch,
+    hasLivePlan: function () { return !!(state.plan && state.plan.planId && !state.planUsed && !state.planStale); },
     _state: state,
     _summarize: summarize
   };
