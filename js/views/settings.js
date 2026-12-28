@@ -33,10 +33,13 @@
   var POLICY_TEXT = {
     ON_ONLY: '화면에서는 켜기만 가능',
     DOWN: '현재값 이하로만(조이기)',
+    UP: '현재값 이상으로만(조이기)',
     LATER: '현재보다 늦게만(좁히기)',
     EARLIER: '현재보다 이르게만(좁히기)',
     FREE: ''
   };
+  /** 알 수 없는 정책은 화면에서 바꾸지 않는다(fail-closed). */
+  function editable(s) { return s.apiPolicy !== 'ON_ONLY' && Object.prototype.hasOwnProperty.call(POLICY_TEXT, s.apiPolicy || 'FREE'); }
 
   /* ── 렌더 ───────────────────────────────────────────── */
 
@@ -59,8 +62,18 @@
     var names = {};
     (cfg.assetRows || []).forEach(function (a) { names[a.row] = a.name; });
     if (!rows.length) return '<div class="empty">주문 잠금 중인 종목이 없습니다.</div>';
-    return rows.map(function (r) {
+    var anyCorrupt = rows.some(function (r) { return locks[r] && locks[r].corrupt; });
+    return (anyCorrupt
+      ? '<div class="plan-state is-error"><b>주문 잠금 데이터 파손 — 모든 종목이 잠금으로 취급됩니다</b>' +
+        '<span>파손된 잠금 키를 해제해야 정상화됩니다. 어느 행이 파손됐는지는 리밸런싱 탭 경고(ORDER_LOCK_번호)에 나옵니다. ' +
+        'KIS 앱에서 미체결을 확인한 뒤 해당 행을 해제하세요.</span></div>'
+      : '') + rows.map(function (r) {
       var l = locks[r] || {};
+      if (l.corrupt) {
+        return '<div class="lock-row"><div class="lock-body"><b>' + esc(names[r] || ('row ' + r)) + '</b> <span class="otag is-exit">파손으로 인한 잠금</span>' +
+          '<span class="lock-meta">주문 기록이 아니라 안전 조치로 잠긴 상태</span></div>' +
+          '<button type="button" class="link-btn lock-clear-btn" data-row="' + esc(r) + '" data-name="' + esc(names[r] || ('row ' + r)) + '" data-dry="0">잠금 해제…</button></div>';
+      }
       return '<div class="lock-row">' +
         '<div class="lock-body">' +
           '<b>' + esc(names[r] || ('row ' + r)) + '</b>' +
@@ -76,7 +89,7 @@
 
   function inputHtml(s, v) {
     var id = 'cfg_' + s.k;
-    var dis = s.apiPolicy === 'ON_ONLY' ? ' disabled' : '';
+    var dis = editable(s) ? '' : ' disabled';
     if (s.t === 'bool') {
       return '<select class="viz-select cfg-input" id="' + id + '" data-k="' + esc(s.k) + '"' + dis + '>' +
         '<option value="true"' + (v === true ? ' selected' : '') + '>켜짐</option>' +
@@ -89,8 +102,9 @@
     }
     if (s.t === 'num') {
       var max = s.apiPolicy === 'DOWN' ? Math.min(Number(s.max), Number(v)) : s.max;
+      var min = s.apiPolicy === 'UP' ? Math.max(Number(s.min), Number(v)) : s.min;
       return '<input type="number" class="cfg-input" id="' + id + '" data-k="' + esc(s.k) + '" step="any" inputmode="decimal"' +
-        ' min="' + esc(s.min) + '" max="' + esc(max) + '" value="' + esc(v) + '"' + dis + '>';
+        ' min="' + esc(min) + '" max="' + esc(max) + '" value="' + esc(v) + '"' + dis + '>';
     }
     return '<input type="text" class="cfg-input" id="' + id + '" data-k="' + esc(s.k) + '" value="' + esc(v) + '"' +
       (s.t === 'time' ? ' placeholder="HH:MM" inputmode="numeric"' : '') + dis + '>';
@@ -101,6 +115,7 @@
     if (s.t === 'num' && isFinite(Number(s.max)) && Number(s.max) <= 1 && isFinite(Number(v))) parts.push('현재 ' + (Number(v) * 100).toFixed(2).replace(/\.?0+$/, '') + '%');
     if (s.t === 'num' || s.t === 'time') parts.push('범위 ' + s.min + '~' + s.max);
     if (POLICY_TEXT[s.apiPolicy]) parts.push(POLICY_TEXT[s.apiPolicy]);
+    if (!editable(s) && s.apiPolicy !== 'ON_ONLY') parts.push('알 수 없는 정책(' + s.apiPolicy + ') — 화면에서 변경 불가');
     if (s.overridden) parts.push('스크립트 속성 값');
     else parts.push('기본값');
     return parts.join(' · ');
@@ -178,7 +193,7 @@
     (cfg.spec || []).forEach(function (s) {
       if (s.k === 'DRY_RUN') return;
       var el = $('cfg_' + s.k);
-      if (!el) return;
+      if (!el || !editable(s)) return;
       var cur = cfg.values[s.k], raw = el.value, val;
       if (s.t === 'num') {
         if (String(raw).trim() === '') { errors.push(s.k + ': 값이 비어 있습니다'); return; }
@@ -187,6 +202,7 @@
         if (val === Number(cur)) return;
         if (val < Number(s.min) || val > Number(s.max)) errors.push(s.k + ': ' + s.min + '~' + s.max + ' 범위');
         if (s.apiPolicy === 'DOWN' && val > Number(cur) + 1e-12) errors.push(s.k + ': 현재값(' + cur + ') 이하로만 바꿀 수 있습니다');
+        if (s.apiPolicy === 'UP' && val < Number(cur) - 1e-12) errors.push(s.k + ': 현재값(' + cur + ') 이상으로만 바꿀 수 있습니다');
       } else if (s.t === 'bool') {
         val = raw === 'true';
         if (val === cur) return;

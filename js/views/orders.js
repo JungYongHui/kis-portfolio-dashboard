@@ -274,6 +274,21 @@
       '<tbody>' + rows + '</tbody></table></div>' + cashNote;
   }
 
+  /** warnings 에서 "주문 잠금 데이터 파손(ORDER_LOCK_16, …)" 을 찾아 행 번호를 뽑는다. */
+  function corruptLockRows(warnings) {
+    var out = { found: false, rows: [] };
+    (warnings || []).forEach(function (w) {
+      var m = /주문 잠금 데이터 파손\(([^)]*)\)/.exec(String(w));
+      if (!m) return;
+      out.found = true;
+      (m[1].match(/ORDER_LOCK_(\d+)/g) || []).forEach(function (k) {
+        var r = k.replace('ORDER_LOCK_', '');
+        if (out.rows.indexOf(r) < 0) out.rows.push(r);
+      });
+    });
+    return out;
+  }
+
   function anyBreach(p) {
     return (p.categories || []).some(function (c) { return c.status === 'breach'; });
   }
@@ -290,7 +305,9 @@
         (p.errors && p.errors.length ? '<ul>' + p.errors.map(function (e) { return '<li>' + esc(e) + '</li>'; }).join('') + '</ul>' : '') +
         '</div>';
     } else if (!items().length) {
-      if (anyBreach(p)) {
+      if (corruptLockRows(p.warnings).found) {
+        /* 아래 파손 경고가 설명한다 */
+      } else if (anyBreach(p)) {
         h += '<div class="plan-state is-warn"><b>실행할 주문 없음</b>' +
           '<span>허용 범위를 벗어난 카테고리가 있지만 후보가 모두 제외됐습니다(소액·잠금·현금부족 등 — 아래 제외 목록 참고).</span></div>';
       } else {
@@ -328,8 +345,29 @@
       h += '<div class="plan-alert is-info">' + esc(s.message || (s.pool + ' 부족 — 약 ' + won(s.amount) + '원 입금 시 해소')) + '</div>';
     });
 
+    // 잠금 데이터 파손(리뷰 N-1): 서버가 모든 종목을 잠금 취급 → 항목 0건. 파손된 행을 해제해야 정상화된다.
+    var corrupt = corruptLockRows(p.warnings);
+    if (corrupt.found) {
+      h += '<div class="plan-state is-error"><b>주문 잠금 데이터 파손 — 지금은 모든 종목이 잠금 상태로 취급됩니다</b>' +
+        '<span>KIS 앱에서 미체결 주문을 확인한 뒤 파손된 잠금을 해제하세요. 해제 전까지 계획 항목은 0건입니다.</span>' +
+        (corrupt.rows.length
+          ? '<span class="lock-fix">' + corrupt.rows.map(function (r) {
+              return '<button type="button" class="btn btn-secondary ex-unlock" data-row="' + esc(r) + '" data-name="row ' + esc(r) + '(파손된 잠금)">row ' + esc(r) + ' 잠금 해제…</button>';
+            }).join('') + '</span>'
+          : '<span>파손된 행을 경고 문구에서 찾지 못했습니다 — 설정 탭의 잠금 목록에서 해제하세요.</span>') +
+        '</div>';
+    }
+
+    // 실잔고 불명 → 매수·매도 모두 비활성(리뷰 F-2/N-10). tradeBlocked 우선, 없으면 호환 이름 sellBlocked.
+    var tb = p.tradeBlocked || p.sellBlocked || {};
+    var tbRows = Object.keys(tb);
+    if (tbRows.length) {
+      h += '<div class="plan-alert">실잔고 확인 불가 — <b>매수·매도 모두 비활성</b>: ' +
+        tbRows.map(function (r) { return 'row ' + esc(r) + '(' + esc(tb[r]) + ')'; }).join(', ') + '</div>';
+    }
+
     // 잠금 중
-    var locked = (p.lockedRows || []);
+    var locked = corrupt.found ? [] : (p.lockedRows || []);
     if (locked.length) {
       h += '<div class="plan-alert">주문 잠금 중인 종목 ' + locked.length + '건(row ' + locked.map(esc).join(', ') + ') — 체결/실잔고 반영 전이라 계획에서 제외됩니다. ' +
         '수동 해제는 설정 탭.</div>';
@@ -379,7 +417,7 @@
     var lines = [];
     if (dis) lines.push('<span class="order-row-warn">선택 불가: ' + esc(p.disabledReason || '비활성') + '</span>');
     if (p.needsSellFunding && !sellCheckedInPool(poolOf(p)) && !dis) {
-      lines.push('<span class="order-row-warn">같은 계좌 매도가 선택되지 않았습니다 — 현금이 모자라면 서버가 줄이거나 건너뜁니다.</span>');
+      lines.push('<span class="order-row-warn">같은 계좌 매도가 선택되지 않았습니다 — 매도대금이 필요한 매수라 서버가 건너뜁니다(SKIP).</span>');
     }
     if (over) lines.push('<span class="order-row-warn">종목당 상한 초과 — 서버가 줄이거나 차단합니다.</span>');
     if (p.sheetMismatch) lines.push('<span class="order-row-note">시트 O열(' + esc(signedWon(p.sheetQty)) + '주)과 방향이 다릅니다 — 계획은 실잔고 기준입니다.</span>');
@@ -720,7 +758,8 @@
       renderLogWarn();
       renderResults();
       toast(data && data.ok ? (data.dryRun ? '모의 실행이 끝났습니다. 결과를 확인하세요.' : '주문 요청이 처리됐습니다. 결과를 확인하세요.')
-        : '요청이 거부되었거나 일부 실패했습니다. 결과를 확인하세요.');
+        : (/^실행 중 오류/.test(String(data && data.error || '')) ? '실행 중 오류 — 일부 주문이 접수됐을 수 있습니다. 결과를 확인하세요.'
+          : '요청 전체가 거부됐습니다(주문 0건). 계획을 다시 조회합니다.'));
       $('orderResultCard').scrollIntoView && $('orderResultCard').scrollIntoView({ block: 'start', behavior: 'smooth' });
     } catch (e) {
       // 서버가 JSON 으로 명확히 거부(라우터 검증) → 주문 0건. 토큰 없음 → fetch 전 실패.
@@ -747,7 +786,9 @@
       state.executing = false;
       $('orderCancelBtn').disabled = false;
       loadLog();                 // 어떤 경우든 감사로그를 즉시 갱신
-      loadPlan(true);            // planId 소진 → 새 계획 강제 재조회
+      // planId 소진 + 실행 epoch(리뷰 B-1): 이전에 받은 계획은 서버가 모두 거부 → 성공·실패 무관 새 계획 강제 재조회.
+      // (조회 중이면 끝난 뒤 다시 받도록 예약한다.)
+      if (state.loading) state.reloadAfter = true; else loadPlan(true);
     }
   }
 
@@ -760,9 +801,15 @@
     FAIL: { kind: 'fail', label: '실패' }
   };
 
+  /** FAIL 중 "응답 불명 … 잠금 유지" — 실제로 접수됐을 수 있다(리뷰 F-3). */
   function mayBeAccepted(r) {
     return r && r.status === 'FAIL' && /잠금 유지/.test(String(r.reason || ''));
   }
+  /** FAIL 중 KIS 의 명확한 거부("주문 거부") — 주문 안 됨, 잠금 해제됨. */
+  function clearlyRejected(r) {
+    return r && r.status === 'FAIL' && !mayBeAccepted(r) && /^주문 거부/.test(String(r.reason || ''));
+  }
+  var STALE_PLAN_RE = /다른 실행이 있었|이미 실행된 계획|만료|존재하지 않|모드\(DRY_RUN/;
 
   function renderResults() {
     var card = $('orderResultCard');
@@ -779,9 +826,18 @@
       ? '<div class="mode-banner is-dry"><b>모의 실행 결과 — 실제 주문은 전송되지 않았습니다</b><span>주문이력에 DRYRUN으로 기록됐고, 실행한 종목에는 그날 주문 잠금이 걸립니다.</span></div>'
       : '<p class="order-note is-warn"><b>접수 ≠ 체결.</b> "접수"는 증권사가 주문을 받았다는 뜻일 뿐입니다. 체결 여부는 KIS 앱 체결/미체결 내역에서 확인하세요.</p>';
 
+    // 응답 규칙(리뷰 N-7): data.ok:false = 요청 전체 거부(주문 0건). 단 '실행 중 오류: …' 는 일부가 이미 접수됐을 수 있다.
     if (!data.ok) {
-      h += '<div class="plan-state is-error"><b>요청이 거부되었거나 실행 중 오류가 났습니다</b><span>' + esc(data.error || '') +
-        '</span><span>아래 항목별 상태가 실제 처리 결과입니다. 이 계획은 다시 쓸 수 없으니 새 계획을 조회하세요.</span></div>';
+      var midway = /^실행 중 오류/.test(String(data.error || ''));
+      if (midway) {
+        h += '<div class="plan-state is-error"><b>실행 중 오류 — 일부 주문이 이미 접수됐을 수 있습니다</b><span>' + esc(data.error || '') +
+          '</span><span>아래 항목별 상태와 주문 이력, KIS 앱 미체결 내역을 확인하기 전에는 재시도하지 마세요.</span></div>';
+      } else {
+        h += '<div class="plan-state is-warn"><b>요청 전체가 거부됐습니다 — 주문은 전송되지 않았습니다</b><span>' + esc(data.error || '') + '</span>' +
+          (STALE_PLAN_RE.test(String(data.error || ''))
+            ? '<span>다른 탭·기기의 실행이나 만료 때문에 이 계획은 더 이상 쓸 수 없습니다. 새 계획을 자동으로 다시 조회했습니다 — 내용을 확인하고 다시 실행하세요.</span>'
+            : '<span>새 계획을 다시 조회했습니다.</span>') + '</div>';
+      }
     }
 
     var risky = results.filter(mayBeAccepted);
@@ -817,6 +873,7 @@
           (detail ? '<span class="result-detail">' + esc(detail) + '</span>' : '') +
           (r.reason ? '<span class="result-msg' + (r.status === 'FAIL' ? ' is-warn' : '') + '">' + esc(r.reason) + '</span>' : '') +
           (mayBeAccepted(r) ? '<span class="result-msg is-warn"><b>주문이 실제로 접수됐을 수 있음 — KIS 앱에서 확인하세요.</b></span>' : '') +
+          (clearlyRejected(r) ? '<span class="result-msg">증권사가 거부 — 주문은 성립하지 않았고 잠금도 풀렸습니다.</span>' : '') +
           (r.odno ? '<span class="result-msg">주문번호 ' + esc(r.odno) + '</span>' : '') +
           (r.msg1 ? (r.status === 'DRYRUN'
             ? '<details class="result-raw"><summary>모의 주문 내용</summary><code>' + esc(r.msg1) + '</code></details>'
@@ -879,6 +936,7 @@
           (meta ? '<span class="result-msg">' + esc(meta) + '</span>' : '') +
           (e.message ? '<span class="result-msg' + (st === 'FAIL' ? ' is-warn' : '') + '">' + esc(e.message) + '</span>' : '') +
           (st === 'FAIL' && /잠금 유지/.test(String(e.message || '')) ? '<span class="result-msg is-warn"><b>실제로 접수됐을 수 있음 — KIS 앱에서 확인</b></span>' : '') +
+          (st === 'FAIL' && /^주문 거부/.test(String(e.message || '')) ? '<span class="result-msg">증권사가 거부 — 주문 안 됨</span>' : '') +
         '</span>' +
       '</div>';
     }).join('');
@@ -921,6 +979,7 @@
       state.loading = false;
       $('orderReloadBtn').disabled = false;
       renderPlan();
+      if (state.reloadAfter) { state.reloadAfter = false; loadPlan(true); }
     }
   }
 
@@ -981,7 +1040,7 @@
       renderPlanListOnly();
     });
 
-    $('orderExcluded').addEventListener('click', function (e) {
+    $('viewOrders').addEventListener('click', function (e) {
       var b = e.target.closest ? e.target.closest('.ex-unlock') : null;
       if (!b || !global.SettingsView) return;
       global.SettingsView.confirmClearLock(Number(b.dataset.row), b.dataset.name, function () { loadPlan(true); });

@@ -796,6 +796,7 @@ body {
 .order-note.is-warn { color: var(--up); }
 
 .order-toolbar { display: flex; gap: 6px; margin-bottom: 10px; }
+.order-toolbar[hidden] { display: none; }
 
 .order-row {
   display: flex;
@@ -1031,6 +1032,8 @@ body {
 .ex-row .link-btn { flex: 0 0 auto; }
 
 .after-table td { text-align: right; }
+.lock-fix { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.lock-fix .btn { flex: 0 0 auto; padding: 8px 12px; font-size: 12.5px; }
 .after-table td.is-warnc { color: var(--up); font-weight: 700; }
 
 /* 확인 모달 보강 */

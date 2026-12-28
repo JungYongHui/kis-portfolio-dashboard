@@ -867,11 +867,13 @@
     if (r.engineOk === false) {
       parts.push('<b>배지 계산 실패</b>: ' + esc((r.engineErrors || []).join(' / ') || '원인 미상'));
     }
+    var corrupt = (r.engineWarnings || []).filter(function (w) { return /주문 잠금 데이터 파손/.test(String(w)); });
+    if (corrupt.length) parts.push('<b>' + esc(corrupt[0]) + '</b>');
     if (r.cooldown && r.cooldown.active) parts.push('매도 쿨다운 D-' + esc(r.cooldown.daysLeft));
     if (r.dryRun === true) parts.push('주문은 현재 <b>모의 모드</b>(실제 주문 안 나감)');
     el.hidden = !parts.length;
     el.innerHTML = parts.join(' · ');
-    el.classList.toggle('is-warn', r.engineOk === false);
+    el.classList.toggle('is-warn', r.engineOk === false || corrupt.length > 0);
   }
 
   function renderList() {
