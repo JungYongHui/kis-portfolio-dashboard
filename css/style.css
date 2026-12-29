@@ -315,17 +315,24 @@ body {
 .btn[hidden] { display: none; }
 
 /* ── 토스트 ─────────────────────────────────────── */
+/* 화면 하단에 띄운다 — 상단에 두면 같은 어두운 색의 hero(총 평가금액) 위에 겹쳐 구분이 안 된다. */
 .toast {
   position: fixed;
-  top: calc(12px + env(safe-area-inset-top));
+  bottom: calc(16px + env(safe-area-inset-bottom));
   left: 50%;
   transform: translateX(-50%);
+  width: max-content;
   max-width: calc(100vw - 32px);
   background: #111827;
   color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
   padding: 10px 16px;
   border-radius: 10px;
   font-size: 13px;
+  line-height: 1.45;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
   z-index: 100;
   opacity: 0;
   pointer-events: none;
