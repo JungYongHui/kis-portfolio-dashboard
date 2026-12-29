@@ -1166,7 +1166,12 @@
       if (mk && typeof mk === 'object') L.market = { kr: !!mk.kr, us: !!mk.us };
       var iv = data.autoIntervalSec !== undefined ? data.autoIntervalSec : p.autoIntervalSec;
       if (iv !== undefined && iv !== null) L.intervalSec = clampSec(iv);
-      L.staleCount = r.staleCount !== undefined ? Number(r.staleCount) || 0 : L.staleCount;
+      // 상단 "시세 실패 N종목" = 영속 실패 상태(PRICE_FAILED_ROWS → portfolio.rebalance.failedRows).
+      // refresh.staleCount 는 "이번 실행에서 조회한 종목" 기준이라 스로틀·장외(ran:false → 0)·부분 시장 auto 에서
+      // 실패가 사라지거나 줄어 보인다 — 그 값은 ↻ 결과 토스트에만 쓰고, failedRows 가 없을 때만 폴백한다.
+      var fr = p.rebalance && p.rebalance.failedRows;
+      if (portfolio && Array.isArray(fr)) L.staleCount = fr.length;
+      else if (r.staleCount !== undefined) L.staleCount = Number(r.staleCount) || 0;
       renderMeta();
     }
 
