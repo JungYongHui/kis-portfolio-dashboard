@@ -162,17 +162,42 @@
 
   /**
    * POST 요청. body 에 token 을 포함하고 Content-Type 은 text/plain 고정.
-   * (1단계에서는 아직 호출부가 없지만, 계약대로 미리 맞춰 둔다.)
+   * **타임아웃 없음** — 주문(executeOrders) 등 상태를 바꾸는 POST 는 중간에 끊으면
+   * '주문이 나갔는지 모름' 상태가 되므로 응답이 올 때까지 기다린다.
    */
   async function apiPost(action, payload) {
+    return postJson(action, payload, 0);
+  }
+
+  /**
+   * 조회 성격 POST(liveRefresh 처럼 시세를 다시 읽어 시트에 기록만 하는 것) 전용 — 타임아웃을 건다.
+   * 주문·설정 저장 같은 POST 에는 절대 쓰지 않는다(apiPost 를 쓸 것).
+   */
+  async function apiPostRead(action, payload, timeoutMs) {
+    return postJson(action, payload, timeoutMs > 0 ? timeoutMs : 60000);
+  }
+
+  async function postJson(action, payload, timeoutMs) {
     var token = getToken();
     if (!token) throw ApiError('API 토큰이 없습니다.', 'no_token');
     var body = Object.assign({ action: action }, payload || {}, { token: token });
-    var res = await fetch(gasUrl(), {
+    var init = {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
       body: JSON.stringify(body)
-    });
+    };
+    var ctrl = timeoutMs > 0 && typeof AbortController === 'function' ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs) : null;
+    if (ctrl) init.signal = ctrl.signal;
+    var res;
+    try {
+      res = await fetch(gasUrl(), init);
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw ApiError('서버 응답이 ' + Math.round(timeoutMs / 1000) + '초 넘게 없습니다.', 'timeout');
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     return unwrap(await parseJson(res));
   }
 
@@ -189,6 +214,7 @@
   global.API = {
     apiGet: apiGet,
     apiPost: apiPost,
+    apiPostRead: apiPostRead,
     bootstrapToken: bootstrapToken,
     getGasUrl: getGasUrl,
     setGasUrl: setGasUrl,

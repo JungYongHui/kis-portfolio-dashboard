@@ -139,6 +139,7 @@
     // 주문 뷰도 마찬가지 — 열릴 때 계획/상한/이력을 처음 받아온다(읽기 전용 호출뿐).
     if (view === 'orders' && window.OrdersView) window.OrdersView.activate();
     if (view === 'settings' && window.SettingsView) window.SettingsView.activate();
+    if (typeof Live !== 'undefined') Live.nudge();
   }
 
   function wireTabs() {
@@ -208,7 +209,7 @@
         return;
       }
       closeTokenSheet();
-      load();
+      start();
     });
 
     $('tokenInput').addEventListener('keydown', function (e) {
@@ -339,6 +340,7 @@
   function closeTargetSheet() {
     state.targetEdit = null;
     $('targetOverlay').hidden = true;
+    Live.nudge();
   }
 
   function targetError(msg) {
@@ -663,6 +665,7 @@
     $('cashOverlay').hidden = true;
     $('cashCmaInput').value = '';
     cashError('');
+    Live.nudge();
   }
 
   function wireCashSheet() {
@@ -720,7 +723,7 @@
       (up ? '+' : '') + esc(won(data.totalPnl)) + '원 (' + esc(signedPct(data.totalPnlPct, 2)) + ')' +
       '</span>';
 
-    $('updatedAt').textContent = data.updatedAt ? '마지막 갱신 ' + data.updatedAt : '';
+    Live.renderMeta();
   }
 
   function renderChips(categories) {
@@ -929,71 +932,402 @@
 
   /* ── 로딩 ───────────────────────────────────────── */
 
+  /**
+   * 화면에 반영된 포트폴리오의 "요청 순번". 늦게 출발한 요청의 결과가 먼저 그려진 뒤
+   * 먼저 출발한(더 오래된) 요청의 결과가 뒤늦게 도착해 덮어쓰는 것을 막는다.
+   */
+  var reqSeq = 0;
+  var appliedSeq = 0;
+  function nextSeq() { return ++reqSeq; }
+
+  /** portfolio 응답 하나를 화면 전체에 반영한다(GET portfolio·liveRefresh 공용). */
+  function applyPortfolio(portfolio, seq) {
+    if (!portfolio || typeof portfolio !== 'object') return false;
+    if (seq && seq < appliedSeq) return false;   // 더 새로운 데이터가 이미 그려져 있다
+    if (seq) appliedSeq = seq;
+    state.portfolio = portfolio;
+
+    // 상세 모달이 참조할 row 인덱스. 카테고리명은 항목에 없어서 여기서 붙여둔다.
+    var byRow = {};
+    (portfolio.categories || []).forEach(function (cat) {
+      (cat.items || []).forEach(function (it) {
+        if (!it || !it.name) return;
+        byRow[it.row] = Object.assign({}, it, { catName: cat.name });
+      });
+    });
+    state.itemByRow = byRow;
+    state.priceByRow = null;   // 시세 신선도 캐시는 갱신마다 버린다
+
+    renderHero(portfolio);
+    renderChips(portfolio.categories || []);
+    renderRebalNote(portfolio.rebalance);
+    // 실행 epoch(@30): 다른 탭·기기에서 실행이 있었으면 들고 있던 계획을 낡은 것으로 처리한다.
+    if (window.OrdersView && portfolio.rebalance) window.OrdersView.noteExecEpoch(portfolio.rebalance.execEpoch);
+    renderList();
+    // 추이 뷰는 같은 portfolio 응답을 재사용한다(배분 도넛 + 투영 기준값).
+    if (window.TrendsView) window.TrendsView.setPortfolio(portfolio);
+    return true;
+  }
+
+  /** 인증·URL 문제면 설정 시트를 띄우고 true. (load/liveRefresh 공용) */
+  function handleAuthError(e) {
+    if (e.code === 'unauthorized' || e.code === 'no_token') {
+      API.clearToken();
+      setStatus('');
+      Live.stop();
+      openTokenSheet('토큰이 유효하지 않습니다. 다시 입력해주세요.');
+      return true;
+    }
+    if (e.code === 'no_gas_url') {
+      setStatus('');
+      Live.stop();
+      openTokenSheet('백엔드(웹앱) URL을 입력해주세요.');
+      return true;
+    }
+    return false;
+  }
+
+  /** 시트를 다시 읽기만 한다(GET portfolio — KIS 호출 없음). 저장 직후 재조회·시작 직후 첫 렌더에 쓴다. */
   async function load() {
-    if (state.loading) return;
+    if (state.loading) return false;
     if (!API.hasConfig()) {
       openTokenSheet(
         API.hasToken()
           ? '백엔드(웹앱) URL을 입력해주세요. 저장된 토큰은 그대로 쓰입니다.'
           : ''
       );
-      return;
+      return false;
     }
 
     state.loading = true;
-    $('reloadBtn').disabled = true;
-    setStatus('불러오는 중…');
+    syncReloadBtn();
+    if (!state.portfolio) setStatus('불러오는 중…');
+    var seq = nextSeq();
 
     try {
       var portfolio = await API.apiGet('portfolio');
-      state.portfolio = portfolio;
-
-      // 상세 모달이 참조할 row 인덱스. 카테고리명은 항목에 없어서 여기서 붙여둔다.
-      var byRow = {};
-      (portfolio.categories || []).forEach(function (cat) {
-        (cat.items || []).forEach(function (it) {
-          if (!it || !it.name) return;
-          byRow[it.row] = Object.assign({}, it, { catName: cat.name });
-        });
-      });
-      state.itemByRow = byRow;
-      state.priceByRow = null;   // 시세 신선도 캐시는 갱신마다 버린다
-
       setStatus('');
-      renderHero(portfolio);
-      renderChips(portfolio.categories || []);
-      renderRebalNote(portfolio.rebalance);
-      // 실행 epoch(@30): 다른 탭·기기에서 실행이 있었으면 들고 있던 계획을 낡은 것으로 처리한다.
-      if (window.OrdersView && portfolio.rebalance) window.OrdersView.noteExecEpoch(portfolio.rebalance.execEpoch);
-      renderList();
-      // 추이 뷰는 같은 portfolio 응답을 재사용한다(배분 도넛 + 투영 기준값).
-      if (window.TrendsView) window.TrendsView.setPortfolio(portfolio);
+      applyPortfolio(portfolio, seq);
+      Live.noteMeta(portfolio, null);
+      return true;
     } catch (e) {
-      if (e.code === 'unauthorized' || e.code === 'no_token') {
-        API.clearToken();
-        setStatus('');
-        openTokenSheet('토큰이 유효하지 않습니다. 다시 입력해주세요.');
-        return;
-      }
-      if (e.code === 'no_gas_url') {
-        setStatus('');
-        openTokenSheet('백엔드(웹앱) URL을 입력해주세요.');
-        return;
-      }
+      if (handleAuthError(e)) return false;
       setStatus('불러오기 실패: ' + e.message, true);
-      return;
+      return false;
     } finally {
       state.loading = false;
-      $('reloadBtn').disabled = false;
+      syncReloadBtn();
     }
 
     // v6: 카드 배지는 portfolio 의 rebalBadge/band 로 그린다 — rebalancePlan(KIS 호출)은 부르지 않는다.
   }
 
+  function syncReloadBtn() {
+    var busy = state.loading || Live.inFlight();
+    var b = $('reloadBtn');
+    b.disabled = busy;
+    b.classList.toggle('is-spinning', busy);
+    b.setAttribute('aria-busy', String(busy));
+  }
+
+  /* ── 준실시간 시세 갱신(liveRefresh) ─────────────────
+   *
+   * 상태기계(자세한 설명은 _workspace/live_frontend_report.md):
+   *   IDLE ─(타이머 만료·↻·화면 복귀)→ IN_FLIGHT ─(응답)→ 반영(또는 보류) → 다음 예약 → IDLE
+   *   - 예약은 setTimeout 체인(응답이 온 뒤에 다음 회차를 잡는다 — 느린 응답이 겹쳐 쌓이지 않는다).
+   *   - 화면 숨김: 예약 취소(STOPPED). 복귀 시 마지막 시도 후 주기 이상 지났으면 즉시 1회.
+   *   - 사용자 작업 중(BUSY): 자동 호출을 건너뛰고(일시정지), 도착한 데이터는 보관했다가 작업이 끝나면 반영.
+   *   - 장외(autoIntervalSec=0): 자동 갱신 없음. 다만 화면을 계속 켜 둔 채 장이 열리는 경우를 위해
+   *     10분마다 auto 1회(양 시장 장외면 서버가 KIS 를 0회 호출)로 개장 여부만 다시 확인한다.
+   *   - 실패: 화면 값 유지. 연속 3회 실패부터 주기 2배.
+   *   - 구 백엔드(liveRefresh 미지원): 조용히 기존 동작(GET portfolio)으로 돌아간다.
+   */
+  var Live = (function () {
+    var MIN_SEC = 30, MAX_SEC = 300;
+    var CLOSED_PROBE_MS = 10 * 60 * 1000;
+    var BUSY_RECHECK_MS = 3000;
+    var BACKOFF_AFTER = 3;
+
+    var L = {
+      inFlight: false,
+      timer: null,
+      timerKind: null,       // 'auto' | 'probe' | 'busy'
+      intervalSec: 0,        // 서버 권장 주기(0=장외)
+      market: null,          // {kr, us}
+      priceRefreshedAt: null,
+      staleCount: 0,
+      fails: 0,
+      lastAttemptAt: 0,
+      lastDoneAt: 0,         // 마지막 응답(성공·실패) 시각 — 다음 회차는 여기서부터 잰다
+      lastError: null,
+      unsupported: false,
+      paused: false,         // 사용자 작업 중이라 자동 갱신을 쉬는 중
+      pending: null,         // {portfolio, seq, meta} — 작업 중이라 반영을 미룬 데이터
+      stopped: true
+    };
+
+    function visible() { return document.visibilityState === 'visible'; }
+
+    function clampSec(v) {
+      var n = Number(v);
+      if (!isFinite(n) || n <= 0) return 0;
+      return Math.min(MAX_SEC, Math.max(MIN_SEC, Math.round(n)));
+    }
+
+    function effIntervalMs() {
+      return L.intervalSec * 1000 * (L.fails >= BACKOFF_AFTER ? 2 : 1);
+    }
+
+    /** 사용자가 무언가를 편집·확인하는 중이면 그 이유(문구), 아니면 null. */
+    function busyReason() {
+      if (!$('targetOverlay').hidden || state.targetSaving) return '목표비중 편집 중';
+      if (!$('cashOverlay').hidden || state.cashSaving) return '현금 입력 중';
+      if (!$('lockConfirmOverlay').hidden) return '잠금 해제 확인 중';
+      if (state.view === 'orders') {
+        if (!$('orderConfirmOverlay').hidden) return '주문 확인 중';
+        if (window.OrdersView && window.OrdersView.hasLivePlan()) return '주문 계획 확인 중';
+      }
+      if (state.view === 'settings' && window.SettingsView && window.SettingsView.isEditing && window.SettingsView.isEditing()) return '설정 편집 중';
+      if (state.view === 'trends') {
+        var a = document.activeElement;
+        if (a && $('viewTrends').contains(a) && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)) return '추이 옵션 편집 중';
+      }
+      return null;
+    }
+
+    function clearTimer() {
+      if (L.timer) clearTimeout(L.timer);
+      L.timer = null;
+      L.timerKind = null;
+    }
+
+    function arm(kind, ms) {
+      clearTimer();
+      L.timerKind = kind;
+      L.timer = setTimeout(function () { L.timer = null; L.timerKind = null; onTimer(kind); }, Math.max(0, ms));
+    }
+
+    /** 다음 회차를 예약한다(응답 후·복귀 시·작업 종료 시에만 불린다 — setInterval 금지). */
+    function schedule() {
+      clearTimer();
+      if (L.unsupported || L.stopped || !visible() || !API.hasConfig()) { renderMeta(); return; }
+      if (L.paused || L.pending) { arm('busy', BUSY_RECHECK_MS); renderMeta(); return; }
+      var since = Date.now() - L.lastDoneAt;
+      if (L.intervalSec > 0) arm('auto', effIntervalMs() - since);
+      else arm('probe', CLOSED_PROBE_MS - since);
+      renderMeta();
+    }
+
+    function onTimer(kind) {
+      if (!visible() || L.stopped) return;
+      if (busyReason()) { L.paused = true; arm('busy', BUSY_RECHECK_MS); renderMeta(); return; }
+      if (L.paused || L.pending) {
+        // 사용자 작업이 끝났다 → 보관한 데이터 반영, 밀린 회차면 즉시 1회
+        L.paused = false;
+        flushPending();
+        if (kind === 'busy') { resumeDue(); return; }
+      }
+      run('auto');
+    }
+
+    /** 작업 종료·화면 복귀 시: 주기가 지났으면 즉시 1회, 아니면 남은 시간만큼 예약. */
+    function resumeDue() {
+      if (L.unsupported || L.stopped || L.inFlight) { renderMeta(); return; }
+      var period = L.intervalSec > 0 ? effIntervalMs() : CLOSED_PROBE_MS;
+      if (Date.now() - L.lastDoneAt >= period) run('auto');
+      else schedule();
+    }
+
+    function flushPending() {
+      if (!L.pending) return;
+      var p = L.pending;
+      L.pending = null;
+      applyMeta(p.portfolio, p.seq, p.data);
+    }
+
+    /**
+     * 데이터 반영 + 기준시각 갱신. 더 새 데이터가 이미 그려져 있어 반영을 건너뛴 경우
+     * 기준시각은 건드리지 않고(화면 숫자와 어긋나므로) 시장·주기 정보만 받는다.
+     */
+    function applyMeta(portfolio, seq, data) {
+      var applied = applyPortfolio(portfolio, seq);
+      if (applied) noteMeta(portfolio, data);
+      else noteMeta(null, { market: data && data.market, autoIntervalSec: data && data.autoIntervalSec });
+    }
+
+    /** 응답에서 기준시각·시장·주기 정보를 뽑아 보관(표시는 화면에 그려진 데이터 기준). */
+    function noteMeta(portfolio, data) {
+      data = data || {};
+      var r = data.refresh || {};
+      var p = portfolio || {};
+      var pr = r.priceRefreshedAt || p.priceRefreshedAt || (p.rebalance && p.rebalance.priceRefreshedAt) || null;
+      if (pr) L.priceRefreshedAt = pr;
+      var mk = data.market || p.market;
+      if (mk && typeof mk === 'object') L.market = { kr: !!mk.kr, us: !!mk.us };
+      var iv = data.autoIntervalSec !== undefined ? data.autoIntervalSec : p.autoIntervalSec;
+      if (iv !== undefined && iv !== null) L.intervalSec = clampSec(iv);
+      L.staleCount = r.staleCount !== undefined ? Number(r.staleCount) || 0 : L.staleCount;
+      renderMeta();
+    }
+
+    function isUnsupported(e) {
+      return !!(e && e.serverRejected && /알 수 없는 action|unknown.?action/i.test(String(e.message || '')));
+    }
+
+    /**
+     * liveRefresh 1회. manual=화면 열기·↻(사용자 요청 — 결과를 바로 반영), auto=타이머·복귀(작업 중이면 보류).
+     * 진행 중이면 새로 보내지 않는다(중복 클릭 무시).
+     */
+    async function run(mode, opts) {
+      opts = opts || {};
+      if (L.inFlight || L.unsupported || !API.hasConfig()) return false;
+      L.stopped = false;
+      clearTimer();
+      L.inFlight = true;
+      L.lastAttemptAt = Date.now();
+      syncReloadBtn();
+      renderMeta();
+      var seq = nextSeq();
+      var ok = false;
+      try {
+        var data = await API.apiPostRead('liveRefresh', { mode: mode }, 60000);
+        if (!data || typeof data !== 'object' || !data.portfolio) throw new Error('응답 형식이 올바르지 않습니다(portfolio 없음).');
+        L.fails = 0;
+        L.lastError = null;
+        ok = true;
+        // 사용자가 ↻ 을 눌렀으면 바로 반영(그 버튼은 편집 시트·확인 모달이 떠 있으면 누를 수 없다).
+        // 그 밖(시작 직후·자동)에는 작업 중이면 반영을 미룬다 — 편집 중인 화면을 갈아엎지 않는다.
+        if (!opts.userClick && busyReason()) {
+          if (!L.pending || seq > L.pending.seq) L.pending = { portfolio: data.portfolio, seq: seq, data: data };
+          L.paused = true;
+        } else {
+          setStatus('');
+          applyMeta(data.portfolio, seq, data);
+        }
+        if (mode === 'manual' && opts.userClick) {
+          var rf = data.refresh || {};
+          if (rf.staleCount > 0) toast('시세 갱신: ' + rf.staleCount + '종목 실패 — 마지막 성공 값 표시');
+          else if (rf.ran === false && rf.skippedReason) toast('방금 갱신된 값입니다(' + rf.skippedReason + ')');
+        }
+      } catch (e) {
+        if (handleAuthError(e)) return false;
+        if (isUnsupported(e)) {
+          // 서버가 아직 liveRefresh 를 모른다(구 배포) — 기존 방식(시트 재조회)으로 조용히 돌아간다.
+          L.unsupported = true;
+          clearTimer();
+          if (opts.userClick) { L.inFlight = false; syncReloadBtn(); await load(); }
+          return false;
+        }
+        L.fails++;
+        L.lastError = e.message || String(e);
+        if (opts.userClick) toast('시세 갱신 실패 — 화면 값은 그대로입니다: ' + L.lastError);
+        else if (L.fails === BACKOFF_AFTER) toast('자동 시세 갱신이 ' + BACKOFF_AFTER + '회 연속 실패 — 주기를 2배로 늘립니다.');
+      } finally {
+        L.inFlight = false;
+        L.lastDoneAt = Date.now();
+        syncReloadBtn();
+        if (!L.unsupported && !L.stopped) schedule();
+        else renderMeta();
+      }
+      return ok;
+    }
+
+    function pad(n) { return String(n).padStart(2, '0'); }
+    function sameDay(a, b) { return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate(); }
+
+    /** 상단 기준 시각 한 줄. 조각마다 줄바꿈 금지 → 좁은 화면에선 조각 단위로만 넘어간다. */
+    function renderMeta() {
+      var el = $('updatedAt');
+      if (!el) return;
+      var p = state.portfolio;
+      if (!p) { el.innerHTML = ''; return; }
+      var parts = [];
+      var open = !!(L.market && (L.market.kr || L.market.us));
+      var t = L.priceRefreshedAt ? new Date(L.priceRefreshedAt) : null;
+      if (t && isFinite(t.getTime())) {
+        var md = (t.getMonth() + 1) + '/' + t.getDate();
+        var txt;
+        if (open || L.market === null) txt = (sameDay(t, new Date()) ? '' : md + ' ') + pad(t.getHours()) + ':' + pad(t.getMinutes()) + ':' + pad(t.getSeconds());
+        else txt = md + ' ' + pad(t.getHours()) + ':' + pad(t.getMinutes());
+        parts.push('<span class="meta-seg" id="priceBasis">시세 기준 <b>' + esc(txt) + '</b></span>');
+      } else if (p.updatedAt) {
+        parts.push('<span class="meta-seg">마지막 갱신 ' + esc(p.updatedAt) + '</span>');
+      }
+      var reason = L.paused ? busyReason() : null;
+      if (L.unsupported) {
+        // 구 백엔드: 즉시 조회·자동 갱신 없음(시트 재조회만) — 지연이 있을 수 있음을 숨기지 않는다.
+        parts.push('<span class="meta-seg">자동 갱신 없음</span>');
+      } else if (L.market && !open) {
+        parts.push('<span class="meta-seg">장 마감</span>');
+      } else if (L.paused || L.pending) {
+        parts.push('<span class="meta-seg is-paused">자동 일시정지' + (reason ? '(' + esc(reason) + ')' : '') + '</span>');
+      } else if (L.intervalSec > 0 && visible()) {
+        parts.push('<span class="meta-seg">자동 ' + Math.round(effIntervalMs() / 1000) + '초</span>');
+      }
+      if (L.inFlight) parts.push('<span class="meta-seg">갱신 중…</span>');
+      if (L.fails > 0 && !L.inFlight) parts.push('<span class="meta-seg is-warn">갱신 실패' + (L.fails > 1 ? ' ' + L.fails + '회' : '') + '</span>');
+      if (L.staleCount > 0) parts.push('<span class="meta-seg is-warn">시세 실패 ' + L.staleCount + '종목</span>');
+      el.innerHTML = parts.join('<span class="meta-dot" aria-hidden="true"> · </span>');
+      if (L.lastError && L.fails > 0) el.title = '마지막 오류: ' + L.lastError; else el.removeAttribute('title');
+    }
+
+    function onVisibility() {
+      if (L.unsupported) return;
+      if (!visible()) { clearTimer(); renderMeta(); return; }
+      if (L.stopped || !state.portfolio) return;
+      if (busyReason()) { L.paused = true; schedule(); return; }
+      L.paused = false;
+      flushPending();
+      resumeDue();
+    }
+
+    /** 편집 시트를 닫거나 탭을 옮긴 직후 — 일시정지 중이었다면 곧바로 재개 판단. */
+    function nudge() {
+      if (!(L.paused || L.pending) || L.inFlight || L.stopped) return;
+      setTimeout(function () { if ((L.paused || L.pending) && !busyReason() && visible()) onTimer('busy'); }, 0);
+    }
+
+    function stop() { L.stopped = true; clearTimer(); }
+
+    /** 연결 설정을 새로 저장했을 때: 다른 백엔드일 수 있으니 미지원·실패 이력을 지운다. */
+    function reset() { L.unsupported = false; L.fails = 0; L.lastError = null; L.pending = null; L.paused = false; }
+
+    return {
+      run: run,
+      noteMeta: noteMeta,
+      onVisibility: onVisibility,
+      nudge: nudge,
+      stop: stop,
+      reset: reset,
+      inFlight: function () { return L.inFlight; },
+      unsupported: function () { return L.unsupported; },
+      renderMeta: renderMeta,
+      _state: L,
+      _busyReason: busyReason
+    };
+  })();
+
+  /** 시작·토큰 저장 직후: 시트 값으로 즉시 그리고 → KIS 즉시 조회(manual)로 다시 그린다. */
+  async function start() {
+    Live.reset();
+    await load();
+    // GET 이 실패해도 liveRefresh 응답에 portfolio 가 오므로 한 번은 시도한다.
+    // 단 설정·인증 문제(설정 시트가 떠 있음)면 보내지 않는다.
+    if (!API.hasConfig() || !$('tokenOverlay').hidden) return;
+    await Live.run('manual');
+  }
+
+  /** ↻ — 즉시 KIS 조회. 구 백엔드면 시트 재조회. 진행 중이면 무시. */
+  function onReload() {
+    if (state.loading || Live.inFlight()) return;
+    if (Live.unsupported()) { load(); return; }
+    Live.run('manual', { userClick: true });
+  }
+
   /* ── 시작 ───────────────────────────────────────── */
 
   // 추이 뷰가 토스트를 쓸 수 있게 최소 인터페이스만 공개한다.
-  window.Dashboard = { toast: toast, setView: setView };
+  window.Dashboard = { toast: toast, setView: setView, live: Live };
 
   wireTokenSheet();
   wireTabs();
@@ -1005,7 +1339,7 @@
   if (window.TrendsView) window.TrendsView.wire();
   if (window.OrdersView) window.OrdersView.wire();
   if (window.SettingsView) window.SettingsView.wire();
-  $('reloadBtn').addEventListener('click', load);
+  $('reloadBtn').addEventListener('click', onReload);
 
   // 화면 복귀 시(@30 실행 epoch): 실행 가능한 계획을 들고 있으면 portfolio 를 다시 받아 execEpoch 와 비교한다.
   // (rebalancePlan 은 KIS 를 호출하므로 여기서 부르지 않는다. 낡았으면 OrdersView 가 주문 탭에서 재조회한다.)
@@ -1017,8 +1351,13 @@
     lastVisibleCheck = Date.now();
     load();
   });
+  // 준실시간 자동 갱신: 숨김 시 중단, 복귀 시 주기가 지났으면 즉시 1회(위 execEpoch 확인과 독립).
+  document.addEventListener('visibilitychange', function () { Live.onVisibility(); });
+  // 다른 곳(주문·설정 모달 등)에서 사용자 작업이 끝났을 수 있다 — 클릭·포커스 이동 뒤 일시정지 해제를 확인한다.
+  document.addEventListener('click', function () { Live.nudge(); });
+  document.addEventListener('focusout', function () { Live.nudge(); });
   setView('holdings');
 
-  if (API.hasConfig()) load();
+  if (API.hasConfig()) start();
   else openTokenSheet();
 })();

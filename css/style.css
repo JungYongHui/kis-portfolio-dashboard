@@ -94,7 +94,7 @@ body {
 .hero-label { font-size: 13px; opacity: 0.7; }
 .hero-total { font-size: 28px; font-weight: 700; margin-top: 4px; letter-spacing: -0.02em; }
 .hero-sub { font-size: 13px; margin-top: 6px; opacity: 0.92; }
-.hero-meta { font-size: 12px; opacity: 0.5; margin-top: 4px; }
+.hero-meta { font-size: 12px; opacity: 0.72; margin-top: 4px; }
 .hero .up { color: #ff8a8a; }
 .hero .down { color: #8ab4ff; }
 
@@ -109,6 +109,17 @@ body {
   cursor: pointer;
 }
 .ghost-btn:disabled { opacity: 0.5; }
+/* ↻ 진행 중 — 회전(움직임 줄이기 설정이면 깜빡임 없이 흐리게만) */
+.ghost-btn.is-spinning { opacity: 0.75; animation: reload-spin 0.9s linear infinite; }
+@keyframes reload-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .ghost-btn.is-spinning { animation: none; } }
+
+/* 시세 기준 시각 한 줄 — 조각 단위로만 줄바꿈(숫자 중간에서 끊기지 않게) */
+.hero-meta { font-variant-numeric: tabular-nums; line-height: 1.5; }
+.hero-meta .meta-seg { white-space: nowrap; }
+.hero-meta .meta-seg b { font-weight: 600; }
+.hero-meta .is-warn { color: #ffd27a; }
+.hero-meta .is-paused { color: inherit; }
 
 /* ── 카테고리 칩 ─────────────────────────────────── */
 .chips {

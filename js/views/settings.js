@@ -376,5 +376,17 @@
     });
   }
 
-  global.SettingsView = { wire: wire, activate: activate, confirmClearLock: confirmClearLock, _state: state };
+  /**
+   * 사용자가 설정을 고치는 중인가(저장 안 한 변경·저장 중·입력칸 포커스·잠금 해제 확인).
+   * app.js 의 자동 시세 갱신이 이 동안 화면을 다시 그리지 않도록 쓴다.
+   */
+  function isEditing() {
+    if (state.saving || state.lockBusy) return true;
+    var a = document.activeElement;
+    var box = $('settingsBody');
+    if (a && box && box.contains(a) && a.classList && a.classList.contains('cfg-input')) return true;
+    return collectChanges().changes.length > 0;
+  }
+
+  global.SettingsView = { wire: wire, activate: activate, confirmClearLock: confirmClearLock, isEditing: isEditing, _state: state };
 })(window);
